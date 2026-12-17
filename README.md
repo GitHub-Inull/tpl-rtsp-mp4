@@ -1,6 +1,6 @@
-# RTSP 录像台（NAS 端）
+# RTSP 录像台
 
-一个可在 TrueNAS / Docker 上运行的 NAS 端服务，负责：
+一个可在  Docker 上运行的 RTSP 录像台，适用于NAS 负责：
 
 - RTSP **主码流**录像（视频 `-c copy`；音频按兼容模式复制或只转音频为 AAC）；
 - 录像文件索引、A/B 时间段播放（带真实时长的 concat 清单）；
