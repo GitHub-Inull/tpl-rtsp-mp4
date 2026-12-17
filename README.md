@@ -2,48 +2,81 @@
 
 一个可在 TrueNAS / Docker 上运行的 NAS 端服务，负责：
 
-- RTSP **主码流** `-c copy` 录像；
-- 录像文件索引、A/B 时间段播放；
-- 按 A/B 时间段导出 MP4；
-- 接收外部设备的人物检测结果和 VLM 转述结果；
-- 事件列表（转述文字、时间、缩略图、事件片段）。
+- RTSP **主码流**录像（视频 `-c copy`；音频按兼容模式复制或只转音频为 AAC）；
+- 录像文件索引、A/B 时间段播放（带真实时长的 concat 清单）；
+- 按 A/B 时间段导出 MP4（快速复制 / 精确重编码，均校验输出是否覆盖请求区间）；
+- 接收外部设备的人物检测结果和 VLM 转述结果（幂等、可修订、带重试队列）；
+- 事件列表（转述文字、时间、缩略图、事件片段）；
+- 录像健康状态、保留策略与磁盘水位清理。
 
-> 本镜像不包含 YOLO，也不包含 VLM。人物检测在外部设备上完成；转述模型由外部设备调用 API。  
-> NAS 只负责录像、剪辑、存储和网页展示。
+> **外部依赖说明**：本镜像**不包含 YOLO，不包含 VLM，也不调用转述模型 API**。人物检测在外部设备上完成；转述文字由外部设备调用它自己的 caption API 得到，然后通过 `POST /api/events` 提交给本服务。NAS 只负责录像、索引、切片、存储、清理和网页展示。摄像头子码流不进入本容器；本容器只录制主码流（例如 `.../stream1`），外部检测设备使用子码流（例如 `.../stream2`）。
 
 ## 架构
 
+推荐的双容器模式（`docker-compose.yml`）：
+
 ```text
-摄像头主码流 ──> 本容器 recorder ──> 1小时 MP4 ──> indexer ──> SQLite
-                                                         │
-                                                     Web/API
-                                                         │
-外部检测设备（子码流） ──> YOLO + 转述 API ──> POST /api/events
+摄像头主码流 ──> recorder 容器（FFmpeg，视频 -c copy）
+                    ├─ 300 秒 MP4 分片 ──> /data/recordings ──> indexer ──> SQLite
+                    └─ /data/status/recorder.json ──> /api/health（Web 读取）
+                                                          │
+外部检测设备（子码流）                                    ▼
+  YOLO + 外部 caption API ──POST /api/events──> web 容器（FastAPI / Web UI /
+                                                   索引器 / 媒体 Worker / HLS / 保留清理）
+                                                          │
+                                             播放 / 导出 / 事件片段 / 健康状态
 ```
 
-摄像头子码流不进入本容器。外部检测设备使用子码流，例如前面验证过的
-`...:23456/stream2`；本容器使用主码流 `...:23456/stream1`。
+- **web**：Web/API、SQLite、索引器、媒体 Worker、HLS、事件/导出、保留清理；
+- **recorder**：只运行 RTSP 录像。更新或重启 web 容器时录像不中断，这是推荐双容器的原因；
+- **all**：单容器模式，由 `app/entrypoint.py` 同时启动 Web 和录像子进程，并监督录像子进程（见“健康监控”）。
+
+## 本次审计修复的主要行为变化
+
+如果你从审计修复前的版本升级，请先看这一节：
+
+- **分片默认值从 3600 秒改为 300 秒**（`app/config.py`、`.env.example`、两份 Compose、本 README 一致）。异常断电/FFmpeg 崩溃时，最坏损失从接近 1 小时降到当前 5 分钟分片。
+- **音频兼容**：旧版对音频也 `-c copy`，使用 G.711 A-law/μ-law 的摄像头会反复生成 0 字节文件；新版 `RECORD_AUDIO_MODE=auto` 自动探测，MP4 可封装的音频（如 AAC）直接复制，否则只把音频转成 AAC（默认 64k），视频始终原码流复制。也支持 `copy`/`aac`/`none` 强制模式。
+- **回放/导出时间轴**：concat 清单写入每个文件的真实 `duration`，修复原码流 HLS/导出定位偏移；缺口容忍从 3000 ms 降到 **500 ms**。
+- **缺口与输出校验**：超过容忍值的缺口不再被静默“压缩”，播放/导出返回缺失区间错误；精确导出和事件切片都会校验源覆盖与输出时长；事件只有确认完整覆盖后才变为 `ready`。
+- **事件队列**：增加 `revision`、重试/退避、失败原因；处理中事件时间被修改时旧结果作废并重生成；缺失录像不再阻塞队列；并发相同 `event_id` 不再返回 500；`caption`、`caption_json`、`model`、`prompt_version` 可独立更新。
+- **索引**：删除/移动的录像会标记为 `missing`（多次扫描确认，防止挂载异常误清空），恢复后自动回到 `available`；sidecar 更新可触发重索引；近期目录增量扫描 + 低频全量校验。
+- **健康监控**：`/api/health` 返回数据库、录像器、磁盘、Worker/Indexer 等真实状态；recorder 原子写入状态文件；Docker 健康检查改为**角色感知**（修复 recorder 容器因不提供 HTTP 而永远 unhealthy 的问题）。
+- **保留策略**：新增录像/事件/导出保留天数与磁盘水位清理（代码默认 0，即默认不自动删除；`.env.example` 与 Compose 给出推荐值 60/90/7 天、100 GB/10%）。
+- **其他**：FFmpeg 导出/切片总超时 `CLIP_TIMEOUT_SECONDS`、HLS 等待超时可配置、HLS 转码限制 GOP、转码复选框可显式覆盖默认值、缩略图兼容回退、事件毫秒精度跳转、事件/导出分页、单容器录像子进程监督。
+
+**升级注意**
+
+1. 旧 `.env` 中若保留了 `SEGMENT_SECONDS=3600`，仍按 3600 运行；想用 5 分钟分片请显式改为 300。旧的长录像仍可被索引和播放。
+2. **保留策略**：代码默认值为 0（不删除），但 Compose 与 `.env.example` 采用推荐值（录像 60 天/事件 90 天/导出 7 天）。旧 `.env` 没有这些键时，升级后 Compose 会按推荐值启用自动清理。若你不想自动删除，请在 `.env` 中显式写入 `RECORD_RETENTION_DAYS=0`、`EVENT_RETENTION_DAYS=0`、`EXPORT_RETENTION_DAYS=0`、`MIN_FREE_SPACE_GB=0`、`MIN_FREE_SPACE_PERCENT=0`。
+3. 现有 `app.db` 会自动迁移（新增列/字段），不需要删库重建。详见“索引与录像失效”。
+4. 音视频默认 `auto` 只转音频，CPU 占用远低于视频转码；如已确认摄像头音频与 MP4 兼容，可改 `RECORD_AUDIO_MODE=copy`。
 
 ## 快速开始
 
-需要 Docker Engine 和 Docker Compose。
+需要 Docker Engine 和 Docker Compose（linux/amd64）。
 
 ```bash
 cp .env.example .env
-# 编辑 .env：填写 RTSP_URL、DATA_HOST_PATH、API_TOKEN 等
+# 编辑 .env：填写 RTSP_URL、DATA_HOST_PATH、API_TOKEN 等；
+# 保留策略默认是推荐值，不想自动清理请显式设为 0（见“升级注意”）。
 docker compose up -d --build
 ```
 
 打开：
 
 ```text
-http://NAS-IP:8080
+http://NAS-IP:8080          # 网页
+http://NAS-IP:8080/docs     # API 文档
+http://NAS-IP:8080/api/health  # 健康与录像状态
 ```
 
-查看接口文档：
+查看容器与健康状态：
 
-```text
-http://NAS-IP:8080/docs
+```bash
+docker compose ps
+docker inspect --format '{{.Name}} {{.State.Health.Status}}' $(docker compose ps -q)
+docker compose logs -f --tail=100
 ```
 
 停止：
@@ -52,15 +85,15 @@ http://NAS-IP:8080/docs
 docker compose down
 ```
 
-如果希望只运行一个容器，用：
+如果只能运行一个容器（例如某些 TrueNAS Custom App 不能定义两个服务），用：
 
 ```bash
 docker compose -f docker-compose.all.yml up -d --build
 ```
 
-单容器模式由同一个进程启动录像子进程和 Web 服务。录像服务和 Web 服务耦合度更高；正常情况下更推荐两个服务的 `docker-compose.yml`。
+单容器模式由同一个进程启动录像子进程和 Web 服务，耦合度更高；**正常情况下更推荐双容器的 `docker-compose.yml`**。单容器模式会监督录像子进程，异常退出时重启，超过限制则让容器退出交给 Docker 重启（见“健康监控”）。
 
-## Docker 镜像
+## Docker 镜像与角色
 
 构建镜像：
 
@@ -76,11 +109,28 @@ sh scripts/build_image.sh
 
 镜像内的运行角色由 `APP_ROLE` 控制：
 
-| APP_ROLE | 作用 |
-|---|---|
-| `web` | Web、API、索引、导出任务、事件切片 |
-| `recorder` | 只运行 RTSP 录像 |
-| `all` | 同时运行 Web 和录像 |
+| APP_ROLE | 作用 | Docker 健康检查实际检查的内容 |
+|---|---|---|
+| `web` | Web、API、索引、导出任务、事件切片、保留清理 | `GET /api/health`：HTTP 200 且 `ok=true`（`ok` = 数据库 + Media Worker + Indexer 健康；recorder 状态单独上报，不属于 `ok`） |
+| `recorder` | 只运行 RTSP 录像 | `/data/status/recorder.json`：心跳新鲜、`online=true`、`recording=true`、`ffmpeg_pid` 存活、`last_write_at_ms` 近期有写入 |
+| `all` | 同时运行 Web 和录像（单容器） | 以上两者都要满足 |
+
+旧版 Dockerfile 对所有角色统一检查 `http://127.0.0.1:8080/api/health`，而 `recorder` 角色不提供 HTTP，导致正常录像时 recorder 容器也会被标记 unhealthy。现在由 `scripts/healthcheck.py` 根据 `APP_ROLE` 选择检查方式：
+
+- Dockerfile 的默认 `HEALTHCHECK` 调用 `/app/scripts/healthcheck.py`；
+- 两份 Compose 为每个服务显式配置同样的健康检查（`interval: 30s`、`timeout: 10s`、`start_period: 60s`、`retries: 3`），与 `APP_ROLE` 放在一起便于阅读；
+- 脚本只用 Python 标准库（镜像中没有 curl/wget），输出单行诊断信息，不包含 RTSP 凭据、Token 或 `last_error` 原文。
+
+健康检查的判定阈值（`/api/health` 与健康检查脚本共用）：
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `RECORDER_STATUS_MAX_AGE_SECONDS` | `15` | `recorder.json` 的 `updated_at_ms` 超过该秒数 → recorder 离线 |
+| `RECORDER_MAX_WRITE_AGE_SECONDS` | `30` | `last_write_at_ms` 超过该秒数 → 不算正在录像 |
+
+recorder 每 2 秒写一次状态；`recording` 只有在 FFmpeg 存活且最近 15 秒内观察到了录像文件写入时才为 true。所以“进程还在但不写文件”的情况会被识别为不健康。Docker 健康检查每 30 秒一次、连续 3 次失败才标记 `unhealthy`，因此从录像停止到 Docker 显示 `unhealthy` 通常需要约 1～2 分钟。
+
+> 注意：Docker 的 `restart` 策略只会在**容器进程退出**时重启容器；容器被标记为 `unhealthy` 本身不会触发重启。双容器模式下 recorder 进程异常退出会由 `restart: unless-stopped` 重启；单容器模式下由 entrypoint 监督录像子进程（见“健康监控”）。生产环境建议对 `/api/health` 的 `recording` 或容器健康状态配置外部告警。
 
 如果构建机不是 NAS，可以导出镜像后传到 NAS：
 
@@ -90,7 +140,7 @@ docker save tpl-rtsp-mp4:latest -o tpl-rtsp-mp4.tar
 docker load -i tpl-rtsp-mp4.tar
 ```
 
-如果 TrueNAS 的 Custom App 不支持 `build:`，就在别的机器构建镜像，再导入到 NAS。
+如果 TrueNAS 的 Custom App 不支持 `build:`，就在别的机器（或 amd64 环境）构建镜像，再导入到 NAS；Compose 中 `recorder` 与 `web` 共用 `tpl-rtsp-mp4:latest` 镜像。两份 Compose 都固定 `platform: linux/amd64`，适配 x86_64 TrueNAS（J3455 等）。
 
 ## 数据目录
 
@@ -98,8 +148,9 @@ docker load -i tpl-rtsp-mp4.tar
 
 ```text
 /data/
-  recordings/camera1/YYYYMMDD/YYYYMMDDTHHMMSSZ.mp4
-  app.db
+  recordings/camera1/YYYYMMDD/YYYYMMDDTHHMMSSZ.mp4   # 300 秒分片（默认）
+  status/recorder.json                               # recorder 运行状态（原子写入）
+  app.db                                             # SQLite（WAL 模式）
   hls/                 # 临时播放会话，启动时会清理
   events/clips/        # 事件片段
   events/thumbnails/   # 事件缩略图
@@ -108,6 +159,10 @@ docker load -i tpl-rtsp-mp4.tar
 ```
 
 录像文件名为 UTC。容器内时区固定为 UTC，网页按浏览器本地时区显示。
+
+- 容器内以 root 运行以兼容 TrueNAS 数据集权限。如需非 root 运行，请自行调整数据集权限并覆盖镜像用户；此时请确保 `recordings/`、`status/`、`app.db` 等路径可写（`status/` 目录会自动创建）。
+- `status/recorder.json` 是运行时状态文件，不包含 RTSP URL、密码或 Token；`last_error` 会做凭据脱敏。
+- 保留策略清理会更新数据库并跳过仍在写入的分片；外部手动删除录像时，索引器会先标记 `missing`（见“索引与录像失效”）。
 
 ### 已有录像的导入
 
@@ -122,27 +177,80 @@ docker load -i tpl-rtsp-mp4.tar
    - 13 位毫秒时间戳；
 4. 最后才使用 `mtime - duration` 作为近似值。
 
-判断“刚录完”的条件是 `mtime` 与 `文件名时间 + duration` 相差在 15 秒以内；如果文件是后来复制/导入的，`mtime` 会很新，这时继续使用文件名时间。文件名里的时间一律按 UTC 解释。若已有文件来自本地时间命名，请先重命名或提供 sidecar，否则时间会偏移。
+判断“刚录完”的条件是 `mtime` 与 `文件名时间 + duration` 相差在 15 秒以内；如果文件是后来复制/导入的，`mtime` 会很新，这时继续使用文件名时间。文件名里的时间一律按 UTC 解释。若已有文件来自本地时间命名，请先重命名或提供 sidecar，否则时间会偏移。新补充的 sidecar 即使主视频文件大小/mtime 不变，也会触发重新索引。
 
 ## 录像
 
 环境变量：
 
 - `RTSP_URL`：主码流地址；
-- `SEGMENT_SECONDS`：默认 `3600`，即 1 小时分片；
-- `SEGMENT_AT_CLOCKTIME`：是否尽量按整点切分；
-- `RTSP_TIMEOUT_US`：RTSP socket 超时，默认 15 秒。
+- `SEGMENT_SECONDS`：默认 `300`，即 5 分钟分片；
+- `SEGMENT_AT_CLOCKTIME`：是否尽量按整点/整分切分；
+- `RTSP_TIMEOUT_US`：RTSP socket 超时，默认 15 秒；
+- `RECORD_AUDIO_MODE` / `RECORD_AUDIO_BITRATE`：音频兼容模式与 AAC 码率；
+- `RECORD_FMP4`：可选 fMP4 开关，默认 `false`；
+- `RECORD_STALL_TIMEOUT_SECONDS`：无文件写入的卡流判定时间，默认 60 秒。
 
-录像使用 FFmpeg 的 segment muxer、视频和音频都是 `-c copy`，容器不会对主码流做转码。断流后 recorder 会自动重连。
+分片长度与异常损失：
+
+| 分片长度 | 每天文件数 | 单次异常中断可能损失 |
+|---|---|---|
+| 3600 秒（旧默认） | 24 | 接近 60 分钟 |
+| 300 秒（新默认） | 288 | 接近 5 分钟 |
+| 60 秒 | 1440 | 接近 1 分钟 |
+
+普通 MP4 需要在文件结束时写入 `moov` 等元数据；突然断电、容器被强杀或 FFmpeg 崩溃时，当前未写完的分片可能无法读取（`moov atom not found`）。300 秒分片把最坏损失限制在当前分片内，同时明显缩短事件片段的等待时间。索引器会忽略/标记不可读文件，这类失败会体现在索引状态、`indexer_last_error` 与日志中，不再只是静默的 `last_error=None`。
+
+- **正常停止/升级**：Docker 停止容器时发送 SIGTERM（`stop_grace_period: 30s`），recorder 会让 FFmpeg 收尾并写完当前 MP4（最多等待约 15 秒）；正常停止会尽量保留当前分片。Windows 上对应的是向 FFmpeg 自己的进程组发送 CTRL_BREAK（recorder 让 FFmpeg 保持独立进程组）。
+- **异常强杀后的 FFmpeg 孤儿清理**（契约 §2.4）：如果 recorder 被 SIGKILL（或容器异常）而 FFmpeg 仍作为孤儿进程继续写文件，下次 recorder 启动时会读取旧状态文件：仅当旧 `recorder_pid` 已不在、`ffmpeg_pid` 仍存活、且能证明该进程属于本服务（Linux 检查 `/proc/<pid>/cmdline` 含 ffmpeg 与当前 `recordings/<camera>/%Y%m%d/%Y%m%dT%H%M%SZ.mp4` 输出模式；Windows 检查 Win32_Process 命令行）时，才优雅结束孤儿再开始录像。旧 recorder 仍存活、`recorder_pid` 缺失或无法证明归属时**不会杀进程**，只记录残留风险。容器整体停止会同时结束二者。
+- **fMP4 与异常终止**：`RECORD_FMP4=false`（默认）时，FFmpeg/recorder 被强杀会丢失当前普通 MP4 分片（不可读）；开启 fMP4 后，被强杀的当前分片可恢复到最后一个完整 fragment（合成样本验证：恢复约 2.3 秒 vs 普通 MP4 为 0 秒），但跨过截断尾部的导出/seek 可能提前结束或报错。因此 fMP4 仍需真实摄像头验证，默认关闭。
+
+### 音频兼容
+
+FFmpeg 写法固定为视频 `-c:v copy`，音频由模式决定：
+
+| `RECORD_AUDIO_MODE` | 行为 | 适用场景 |
+|---|---|---|
+| `auto`（默认） | 启动/重连时探测 RTSP 音频 codec：MP4 可直接封装的（AAC、MP3、AC-3/E-AC-3、ALAC）原样复制；其余（G.711 A-law/μ-law、PCM、G.722/G.726、Opus 等）只把音频转成 AAC（`-c:a aac -b:a 64k`） | 大多数摄像头，尤其 G.711 A-law/μ-law |
+| `copy` | 音频原样复制 | 已确认音频与 MP4 兼容、想完全不做音频转码 |
+| `aac` | 音频转 AAC，视频仍复制 | 明确想统一成 AAC |
+| `none` | 只录视频，不带音频 | 不需要声音或排查音频问题 |
+
+G.711 A-law/μ-law 在 `auto` 下会被转成 AAC，不再出现“不断失败、0 字节文件”的循环。`auto` 还有两级兜底：探测失败时直接回退为“只转音频 AAC”；若原样复制的音频被 MP4 封装器拒绝，下一次重连会自动升级为 AAC，而不是无限重试同一个失败命令。音频转码的计算量远低于 4K 视频转码，适合 J3455 一类低功耗 NAS。`RECORD_AUDIO_BITRATE` 默认 `64k`。
+
+### fMP4（可选，默认关闭）
+
+`RECORD_FMP4=true` 时 recorder 改用 fragmented MP4（`movflags=+frag_keyframe+empty_moov+default_base_moof`），分片仍由 segment muxer 按 `SEGMENT_SECONDS` 生成；FFmpeg 被强杀时，当前分片可恢复到最后一个完整 fragment（合成样本验证约 2.3 秒，可读内容显著多于普通 MP4 的 0 秒），但跨过截断尾部的导出/seek 可能提前结束或报错。该功能**默认 `false`**，启动时 recorder 会打印“实验性”警告；开启前必须用真实摄像头验证索引、HLS 播放、导出、事件切片，以及强制中断/断电后的文件可读性与截断尾部行为。未验证前请保持 `false`：普通 MP4 + 300 秒分片仍是默认与推荐配置，300 秒分片已把最坏损失限制在当前分片内，不要用 fMP4 代替分片缩短。
+
+### 断流重连与状态文件
+
+- 摄像头断流或 FFmpeg 退出后，recorder 会重连：重连延迟从 2 秒开始指数退避，最长 30 秒；连续失败时重复的 FFmpeg 错误行会被抑制，失败原因写入日志与状态文件的 `last_error`（已脱敏）。一次失败尝试留下的 0 字节占位分片会被清理，不会堆积成“0 字节文件循环”。
+- `auto` 音频模式在重连时会重新探测音频；一次稳定写入超过约 10 秒的尝试会把重连延迟复位，并清除自动音频回退状态。
+- 如果 FFmpeg 进程存活但长时间没有文件写入（默认 `RECORD_STALL_TIMEOUT_SECONDS=60`；启动宽限约 20 秒，`recording` 在约 15 秒无写入后转为 false），recorder 会结束卡住的 FFmpeg 并重连。
+- 状态文件 `/data/status/recorder.json` 至少每 2 秒原子写入一次（临时文件 + `fsync` + `os.replace`），包含：
+
+| 字段 | 含义 |
+|---|---|
+| `camera_id` | 摄像头 ID |
+| `online` | recorder 进程存活 |
+| `recording` | FFmpeg 正在运行且最近（默认 15 秒内）有录像文件写入 |
+| `ffmpeg_pid` | 当前 FFmpeg PID；无 FFmpeg 时为 0 |
+| `updated_at_ms` | 状态文件心跳时间（毫秒，UTC） |
+| `last_write_at_ms` | 当前或最近录像文件 mtime（毫秒）；从未写入时为 0 |
+| `last_segment_path` | 最近观察到的录像文件路径 |
+| `last_segment_started_at_ms` | 最近分片开始时间 |
+| `last_error` | 最近一次失败原因（脱敏，恢复后保留到被新错误替换） |
+
+附加字段（`last_segment_end_ms`、`current_segment_bytes`、`consecutive_failures`、`next_retry_at_ms`、`last_error_at_ms`、`audio_codec`、`audio_action`、`recorder_pid`）为增量信息，旧消费者可忽略。正常退出（SIGTERM/SIGINT）时会把 `online`/`recording` 写为 false。
 
 ### 事件片段的可见延迟
 
-默认 1 小时分片下，事件发生在当前小时时，主码流 MP4 要等这个 1 小时文件写入完成后才会进入索引，因此：
+默认 300 秒分片下，事件发生在当前分片时，主码流 MP4 要等当前分片写入完成并进入索引后，NAS 才能生成“事件片段/缩略图”：
 
 - 事件条目、转述文字可以立即出现（建议外部设备在 POST 事件时带缩略图）；
-- NAS 从主码流生成的“事件片段/缩略图”可能要等当前小时文件关闭后才有。
-
-如果希望事件片段更快出现，可把 `SEGMENT_SECONDS` 改小，例如 300 或 60，代价是文件数量增加。Web 播放和导出会按真实片段时长处理，不要求必须 1 小时。
+- 没有外部缩略图时，事件刚出现会先显示占位图；NAS 从主码流生成的缩略图/事件片段可能需要等当前分片关闭（最多约 5 分钟）加索引间隔（默认 30 秒）；
+- 如果希望事件片段更快出现，可把 `SEGMENT_SECONDS` 改小，例如 60，代价是文件数量增加（1440 个/天）；不要用极端小的分片替代转码或保留策略；
+- 事件片段只有在录像完整覆盖事件区间、且输出校验通过后才会变成 `ready`；录像暂缺时会等待/重试，而不是生成不完整片段（见“事件接入”）。
 
 ## 播放与导出
 
@@ -151,30 +259,63 @@ docker load -i tpl-rtsp-mp4.tar
 - `回放与导出`：选择 A/B 时间；
 - `播放区间`：按需生成 HLS 会话；
 - `快速导出`：原码流复制，起点落在关键帧；
-- `精确导出`：重新编码，按选定的 A/B 时间切边。
+- `精确导出`：重新编码，按选定的 A/B 时间切边并校验输出；
+- `兼容转码播放` 复选框：显式控制本次播放是否转码，不再被环境变量默认值“强行开启”。
 
 浏览器播放说明：
 
 - 4K HEVC 需要浏览器支持 HEVC 解码。部分 Chrome/Edge 在支持硬件 HEVC 的机器上可以播放，Safari 兼容性较好；
+- 原码流（copy）HLS 对带 HEVC B 帧的流可能因重排序延迟产生时间偏移；当前 TP-Link 主码流实测为 HEVC Main、`has_b_frames=0`、PTS==DTS，不触发该问题。若将来更换为带 B 帧的码流且对 A/B 时间对齐敏感，请使用转码播放/精确导出并在真实摄像头上重新验证；
 - 如果不能播放，勾选“兼容转码播放”，NAS 会生成 H.264 720p HLS。J3455 上转码较慢，不建议作为常态；
+- HLS 转码会显式限制 GOP（关键帧间隔），让分片时长可控；
 - 事件片段默认按 H.264 720p 生成，浏览器兼容性更好，但同样消耗 NAS CPU；
-- 快速导出是 stream copy，不能保证帧级精确；精确导出会重编码。
+- 快速导出是 stream copy，不能保证帧级精确（起点对齐关键帧）；精确导出会重编码并校验实际输出覆盖范围；
+- 缩略图在部分 MJPEG/色彩范围场景下会自动回退到兼容的提取路径（必要时输出 PNG），避免旧版本 FFmpeg 的编码错误导致缩略图一直失败。
+
+### 时间轴、缺口与输出校验
+
+- 每个 concat 清单中的录像文件都带真实 `duration`，HLS、导出和事件切片使用同一套带 duration 的清单，修复原码流回放起点偏移；
+- 原码流（copy）HLS 从请求起点之前最近的关键帧开始生成，会话返回 `start_position_ms`（相对预卷起点的偏移），播放器据此跳过预卷、从接近请求 A 点的位置开始播放；转码 HLS 与精确导出按请求时间切边。精确切片/事件片段要求源区间无缺口覆盖；快速导出返回实际关键帧起点（`actual_start_ms`）；
+- 录像时间轴与文件连续播放时间轴严格区分：两段录像之间缺口超过 `RANGE_GAP_TOLERANCE_MS`（默认 500 ms）时**不会继续拼接**，播放/导出返回可解释错误并给出缺失区间；事件切片保持等待/重试，不生成错误片段；
+- 相邻分片的毫秒级边界抖动（默认 |下一段.start − 上一段.end| ≤ `SEGMENT_BOUNDARY_SNAP_MS`=100 ms）由索引器吸附为连续：下一段起点对齐上一段终点、时长保持不变，避免把编码时间基的几毫秒抖动误判成真实缺口；超过阈值的缺口/重叠保持真实，仍按缺口/重叠规则处理。该吸附只改变数据库索引时间轴，不修改媒体文件；设为 0 可关闭；
+- 大于容忍值的重叠会被裁剪/去重；很小的边界重叠可容忍，并由测试覆盖；
+- `run_clip()` 在生成前确认源区间完整覆盖，生成后用 FFprobe 校验输出时长/终点；输出不足时抛出可识别的“源不完整/生成失败”，不会把请求的结束时间冒充实际结束时间；
+- 返回实际开始/结束时间；快速导出/精确导出的实际起止时间会回写到任务并展示；worker 只有在确认事件片段完整覆盖事件区间时才标记 `ready`；
+- FFmpeg 导出/切片有总超时 `CLIP_TIMEOUT_SECONDS`（默认 1800 秒），超时进程会被结束，避免长期阻塞唯一的媒体 Worker；
+- HLS 首片等待时间可配置：`HLS_WAIT_SECONDS`（复制模式，默认 45 秒）、`HLS_TRANSCODE_WAIT_SECONDS`（转码模式，默认 180 秒）；低配 NAS 上不会无限等待；
+- `PLAYBACK_TRANSCODE` 只作为默认值：`POST /api/play` 省略 `transcode` 时使用该默认值，显式 `true`/`false`（前端复选框）会覆盖默认值，`false` 会真正关闭转码；
 
 对应接口：
 
 ```text
+GET  /api/health      # 健康快照（见“健康监控”）
+GET  /api/status      # 与 /api/health 相同的丰富字段，兼容旧字段
+GET  /api/info        # 摄像头、分片、转码默认值等基础信息
 POST /api/play        { "start": "...", "end": "...", "transcode": false }
+GET  /api/play/{id}
 DELETE /api/play/{id}
+GET  /hls/{session_id}/{filename}
 POST /api/exports     { "start": "...", "end": "...", "exact": true, "height": 720 }
+GET  /api/exports     ?limit=50&offset=0          # 返回 items/limit/offset/total
 GET  /api/exports/{id}
 GET  /api/exports/{id}/download
+GET  /api/coverage    ?from=...&to=...
+POST /api/rescan      # 唤醒索引器并强制一次全量扫描
 ```
 
-时间支持 ISO-8601（带时区）或 13 位毫秒时间戳。内部统一 UTC。
+时间支持 ISO-8601（带时区）或 13 位毫秒时间戳。内部统一 UTC。分页参数 `offset` 与响应中的 `total` 用于历史任务较多时翻页；原有默认值（导出 50 条/页、事件 100 条/页）保持兼容。
+
+常见错误语义：
+
+- 请求区间超出录像覆盖或存在超过 `RANGE_GAP_TOLERANCE_MS` 的缺口：`POST /api/play` 与 `POST /api/exports` 返回 **409**，`detail` 包含缺失/不可用区间信息；不会生成错误内容；
+- HLS 会话数达到 `MAX_HLS_SESSIONS`：`POST /api/play` 返回 **429**；
+- 媒体处理/生成失败：`POST /api/play` 返回 **500**；`POST /api/exports` 在入队前的范围/媒体校验失败返回 **400**（入队后的失败体现在导出任务的 `status=failed` 与 `error`）；
+- 导出任务列表/详情中的 `actual_start_ms`、`actual_end_ms` 是实际输出起止时间；快速导出因关键帧对齐可能与请求时间略有差异，精确导出校验输出覆盖请求区间，覆盖不足时任务失败而不是返回虚假的结束时间；
+- 事件片段未就绪时 `GET /api/events/{id}/clip` 返回 **404**；外部缩略图不存在时缩略图接口返回 **404**。
 
 ## 事件接入
 
-外部检测设备检测到人，调用转述 API，得到文字后，把事件 POST 给本服务。
+外部检测设备检测到人后，调用它自己的转述 API（caption API 是外部服务，不在本镜像内），得到文字后把事件 POST 给本服务：
 
 ```http
 POST /api/events
@@ -195,6 +336,7 @@ Content-Type: application/json
     "objects": ["床", "枕头"]
   },
   "model": "mimo-vl",
+  "prompt_version": "v3",
   "person_count": 1,
   "confidence": 0.92,
   "source": "external-yolo",
@@ -204,19 +346,21 @@ Content-Type: application/json
 
 字段说明：
 
-- `event_id`：外部事件的幂等键。建议必填；重复 POST 同一 `event_id` 会更新文字/缩略图，不会重复插入；
+- `event_id`：外部事件的幂等键，建议必填；重复 POST 同一 `event_id` 会更新已有事件，不会重复插入。并发提交相同 `event_id` 由 SQLite 原子 upsert/事务保护，不再出现唯一约束 500 或重复记录；
 - `start` / `end`：检测事件时间，**不是整个录像范围**。事件片段按这两个时间从主码流中截取；
-- `caption`：转述 API 返回的文字；
+- `caption`：转述 API 返回的文字；`caption_json`：结构化转述结果；`model` / `prompt_version`：模型与提示词版本。**这些字段可独立更新**：只提交 `caption_json` 不会把已有的 `caption`/`model` 清空，单独更新 `model` 或 `prompt_version` 也会保留其他字段；
+- 修改 `start` / `end` 会递增事件的 `revision`，并让正在处理旧版本的 Worker 结果失效、按新时间重新生成片段；
 - `thumbnail_base64`：可选，建议外部设备从子码流截取缩略图一起上传；不传时 NAS 会在主码流文件可用后自己截取；
-- `source` / `model` 等字段只用于展示和追溯。
+- `source` / `person_count` / `confidence` 等字段用于展示和追溯。
 
 API Token：
 
 - `.env` 里设置 `API_TOKEN` 后，`POST /api/events` 需要 `Authorization: Bearer ...`；
-- 未设置时接口不鉴权，仅适合完全可信的局域网环境；
-- Web 页面本身目前没有登录鉴权。
+- 未设置时事件提交接口不鉴权，仅适合完全可信的局域网环境；
+- Web 页面本身没有登录鉴权；
+- API Token 只用于事件提交，不会传给 recorder 容器；RTSP 凭据只传给 recorder，不会传给 web 容器。
 
-外部检测设备可直接使用 `scripts/post_event.py` 作为发送示例：
+外部检测设备可直接使用 `scripts/post_event.py` 作为发送示例（支持 `--caption-json`、`--prompt-version`；未提供的字段不会发送，因此可用来做局部更新）：
 
 ```bash
 python scripts/post_event.py \
@@ -226,16 +370,40 @@ python scripts/post_event.py \
   --start 2026-12-17T10:00:03Z \
   --end 2026-12-17T10:00:06Z \
   --caption "黑衣男子在床边拿起枕头" \
+  --caption-json '{"summary": "黑衣男子在床边拿起枕头", "actions": ["拿起枕头"]}' \
+  --model mimo-vl --prompt-version v3 \
   --thumbnail event.jpg
 ```
 
-主码流文件可用后，NAS 会：
+后续只补充转述结果时，可再次 POST 同一个 `event_id`，只带要更新的字段（`start`/`end` 仍需带上，或保持原值）：
 
-1. 切出事件片段 `events/clips/<event_id>.mp4`；
-2. 生成缩略图（如果外部没有带）；
-3. 状态变为 `ready`，事件页显示“片段可用”。
+```bash
+python scripts/post_event.py --server http://NAS-IP:8080 --event-id demo-1 \
+  --start 2026-12-17T10:00:03Z --end 2026-12-17T10:00:06Z \
+  --caption-json '{"summary": "黑衣男子在床边拿起枕头", "actions": ["拿起枕头", "转身"]}'
+```
 
-如果外部没有提供缩略图，事件刚出现时会先显示占位图；等 1 小时录像文件关闭、索引完成后，缩略图和事件片段才会补齐。
+### 事件队列、等待与重试
+
+主码流文件可用后，Worker 会：
+
+1. 在事件时间范围内确认源录像完整覆盖；暂缺时把事件保持在 `pending`，记录 `retry_count`、`next_retry_at_ms`、`last_attempt_ms`、`failure_reason`，按指数退避重试（基础 30 秒，最长 1800 秒），不阻塞其他事件；
+2. 生成事件片段到临时文件，确认输出完整覆盖事件区间后原子替换为 `events/clips/<event_id>.mp4`；提交前再次检查 `revision`，若事件时间已被修改则丢弃旧结果，由新 revision 重新生成；
+3. 生成缩略图（如果外部没有带；优先从已生成片段提取，其次从录像提取）；
+4. 只有片段与缩略图都确认完成后才全部置为 `ready`。无法完成时按原因区分：
+   - **历史区间已有索引但不覆盖**：连续 `EVENT_MISSING_CONFIRMATIONS`（默认 2）次尝试后标记 `failed`，`failure_reason` 以 `recording_missing` 开头；
+   - **事件靠近/超过当前录像前沿**（可能还在写当前分片）：保持 `pending` 等待，超过 `EVENT_MAX_RETRIES`（默认 20）或创建后超过 `EVENT_MAX_WAIT_SECONDS`（默认 7200 秒）后标记 `failed`（`recording_missing_timeout`）；
+   - **FFmpeg/媒体处理失败**：退避重试，达到最大重试次数或等待上限后标记 `failed`（`processing_failed`）。
+
+队列不会因为历史缺失录像而饿死新事件：50 条缺少录像的旧事件不会阻塞后续新事件（旧实现只取最早 50 条导致确定性饥饿）；`pending_events` 查询只返回已到重试时间的待处理事件。导出任务与事件处理在同一个媒体 Worker 中交替公平调度，持续提交导出时事件不会长期得不到处理。重试/退避参数见 `EVENT_RETRY_BASE_SECONDS`、`EVENT_RETRY_MAX_SECONDS`、`EVENT_MAX_RETRIES`、`EVENT_MAX_WAIT_SECONDS`、`EVENT_MISSING_CONFIRMATIONS`（通常保持默认即可；`EVENT_MAX_WAIT_SECONDS=0` 表示不按等待时间上限失败）。
+
+事件/缩略图状态通过 `GET /api/events/{event_id}` 或列表接口查看：
+
+- `clip_status`：`pending`（等待录像/重试中）、`ready`（片段可用）、`failed`（永久失败，`clip_error` 与 `failure_reason` 说明原因）、`disabled`（`EVENT_CLIP_ENABLED=false`）；
+- `thumbnail_status`：`pending`、`ready`、`failed`；外部已提供缩略图时立即为 `ready`（`thumbnail_source=external`），否则等待生成；
+- 其他字段：`revision`、`retry_count`、`next_retry_at_ms`、`last_attempt_ms`、`failure_reason`、`clip_error`、`has_clip`、`has_thumbnail`、`clip_url`、`thumbnail_url`、`clip_start_ms`/`clip_end_ms`（实际片段起止，片段生成后可能因关键帧对齐略有调整）。
+
+`GET /api/events` 返回 `{items, limit, offset, total}`（默认 `limit=100`，最大 500；`offset` 翻页；`q` 可按转述文字/外部 ID 搜索）。`GET /api/exports` 返回 `{items, limit, offset, total}`（默认 `limit=50`，最大 200）。
 
 ## 事件页面
 
@@ -245,53 +413,259 @@ python scripts/post_event.py \
 - 转述文字；
 - 人物数量、事件日期、片段/缩略图状态；
 - “播放片段”；
-- “在回放中打开”（把 A/B 填回主回放页）。
+- “在回放中打开”（把毫秒级 A/B 填回主回放页，不再因 700 ms 精度丢失而无法播放）；
+- 事件与导出列表支持分页，可查看超过 200/50 条的历史记录。
 
-事件页会自动刷新。
+事件页和健康状态会自动轮询刷新；页面长时间打开时录像在线/正在录像/磁盘/待处理任务状态也会更新。
+
+## 健康监控
+
+`GET /api/health` 在 Web 进程存活时返回 HTTP 200 JSON，字段如下（`ok` 只表示 Web 自身的数据库、Media Worker 与 Indexer 状态；recorder 状态单独上报）：
+
+```json
+{
+  "ok": true,
+  "camera_id": "camera1",
+  "database": true,
+  "recorder_online": true,
+  "recording": true,
+  "last_write_at_ms": 0,
+  "last_segment_end_ms": 0,
+  "current_segment_bytes": 0,
+  "disk_free_bytes": 0,
+  "disk_total_bytes": 0,
+  "pending_events": 0,
+  "pending_exports": 0,
+  "indexer_healthy": true,
+  "worker_healthy": true,
+  "indexer_last_scan_ms": 0,
+  "worker_last_heartbeat_ms": 0
+}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `ok` | `database && worker_healthy && indexer_healthy`；**不包含** recorder 状态 |
+| `database` | SQLite 可访问 |
+| `recorder_online` | 状态文件新鲜（`updated_at_ms` 不超过 `RECORDER_STATUS_MAX_AGE_SECONDS`，默认 15 秒）且 `online=true` |
+| `recording` | recorder 在线、`recorder.json` 的 `recording=true`、`last_write_at_ms>0` 且最近写入不超过 `RECORDER_MAX_WRITE_AGE_SECONDS`（默认 30 秒） |
+| `last_write_at_ms` | 最近录像文件写入时间（来自 recorder 状态，毫秒，UTC） |
+| `last_segment_end_ms` | 已索引录像的最新结束时间（与 `latest_end_ms` 相同） |
+| `current_segment_bytes` | 当前/最近分片文件大小（recorder 在线且状态里的文件存在时统计） |
+| `disk_free_bytes` / `disk_total_bytes` | `/data` 所在文件系统的剩余/总空间 |
+| `pending_events` / `pending_exports` | 待处理事件/导出数量 |
+| `indexer_healthy` / `worker_healthy` | 心跳是否在 `INDEXER_HEARTBEAT_STALE_SECONDS`（默认 120 秒）/ `WORKER_HEARTBEAT_STALE_SECONDS`（默认 15 秒）内；Web 启动后线程运行即会上报心跳 |
+| `indexer_last_scan_ms` / `worker_last_heartbeat_ms` | 最近索引扫描/Worker 心跳时间 |
+
+`/api/health` 还返回以下附加字段（增量，供页面与排障使用，旧消费者可忽略）：
+
+- recorder 细节：`last_segment_path`、`last_segment_started_at_ms`、`ffmpeg_pid`、`recorder_updated_at_ms`、`recorder_last_error`（健康时为 `""`，仅在 recorder 当前不健康且存在错误时给出可见错误）、`recorder_last_error_history`（最近一次错误，即使已恢复）、`recorder_last_error_at_ms`、`recorder_consecutive_failures`、`recorder_next_retry_at_ms`；
+- 时间与索引：`latest_end_ms`（旧字段，等于 `last_segment_end_ms`）、`server_time_ms`、`indexer_last_full_scan_ms`、`indexer_last_error`、`indexer_last_scan_mode`、`indexer_mount_outage`；
+- 磁盘与保留清理：`disk_free_percent`、`disk_low`、`disk_watermark_bytes`、`retention_enabled`、`retention_last_run_ms`、`retention_last_error`、`retention_last_deleted_segments`、`retention_last_deleted_events`、`retention_last_deleted_exports`、`retention_watermark_freed_bytes`。
+
+`/api/status` 现在返回与 `/api/health` 相同的丰富字段（并保留旧的 `latest_end_ms`、`indexer_last_scan_ms`、`indexer_last_error`、`server_time_ms` 等字段），可直接替换旧的轮询实现。`/api/info` 在原有字段外新增 `transcode_height`、`range_gap_tolerance_ms`。
+
+**三种角色与健康的关系（重要）**
+
+- 双容器模式下，`web` 容器的 Docker 健康只代表“Web/API、数据库和后台线程正常”，不代表正在录像；recorder 是否在线/正在录像请看 recorder 容器的健康状态，以及 `/api/health` 的 `recorder_online` 与 `recording`。
+- 因此可能出现“web healthy、recorder unhealthy”的组合——这正说明录像侧出了问题，应告警；修复后 recorder 会恢复；`/api/health` 的 `recorder_online`/`recording` 会在约 15～30 秒内反映变化。
+- 单容器 `APP_ROLE=all` 的 Docker 健康检查**同时要求** `/api/health` 的 `ok=true` 和 recorder 状态文件新鲜且正在录像；任一不满足即 unhealthy。因此摄像头断开（`recording=false`）时 `all` 容器会按设计变为 unhealthy，这正表示录像已停；Docker 重启策略或外部告警应据此介入。
+- Docker 健康状态不会自动重启容器（见“Docker 镜像与角色”）；请结合外部监控或日志告警。
+
+排查命令：
+
+```bash
+curl -fsS http://NAS-IP:8080/api/health | python -m json.tool
+docker compose ps
+docker compose logs -f --tail=200 web recorder
+# 在容器内手动运行健康检查（与 Docker HEALTHCHECK 相同；退出码 0=健康，1=不健康）
+docker compose exec web python /app/scripts/healthcheck.py
+docker compose exec recorder python /app/scripts/healthcheck.py
+# 在 NAS 的 data 目录查看 recorder 状态（路径按 DATA_HOST_PATH 调整）
+# type /mnt/pool/apps/tpl-rtsp-mp4/data/status/recorder.json
+```
+
+常见不健康原因：
+
+- `recorder_online=false` / recorder 容器 `unhealthy`：状态文件过期（recorder 进程退出/被强杀）或 RTSP 连接/认证失败；查看 recorder 日志与 `last_error`。
+- `recording=false`：FFmpeg 退出/重连中、摄像头卡流（最近 15 秒无文件写入）、磁盘写满或音频/封装错误；查看 `last_error` 与 recorder 日志。
+- `ok=false`：`database`、`worker_healthy`、`indexer_healthy` 中某项为 false；查看 `worker_last_heartbeat_ms`、`indexer_last_scan_ms` 与日志。
+- `disk_free_bytes` 持续下降：调整保留策略/容量，见“保留策略与磁盘水位”。
+
+**单容器监督（`APP_ROLE=all`）**
+
+entrypoint 不再只启动录像子进程就不管：它会持续监视录像子进程。子进程异常退出时按 `RECORDER_RESTART_DELAY_SECONDS`（默认 2 秒）延迟重启；在 `RECORDER_RESTART_WINDOW_SECONDS`（默认 300 秒）窗口内最多重启 `RECORDER_MAX_RESTARTS`（默认 5 次；设为 0 表示不限制，不建议）。窗口内退出次数超过上限后，supervisor 会通知 Web 优雅退出，主容器以**退出码 1** 结束，由 Docker `restart` 策略（Compose 中为 `restart: unless-stopped`）重启整个容器，而不是出现“Web 正常、录像已停”却无人发现的情况。正常退出的 recorder 也会在状态文件里写 `online=false`。
+
+## 保留策略与磁盘水位
+
+长期运行时原始录像、导出、事件片段/缩略图、临时文件会持续增长；单摄像头 8 Mbps 主码流约 86 GB/天、2.6 TB/月。新版提供可配置的保留策略和磁盘水位清理：
+
+| 变量 | 代码默认 | `.env.example` / Compose 推荐 | 说明 |
+|---|---|---|---|
+| `RECORD_RETENTION_DAYS` | `0` | `60` | 录像保留天数；`0` 关闭自动删除 |
+| `EVENT_RETENTION_DAYS` | `0` | `90` | 事件、片段与缩略图保留天数；`0` 关闭 |
+| `EXPORT_RETENTION_DAYS` | `0` | `7` | 导出文件保留天数；`0` 关闭 |
+| `MIN_FREE_SPACE_GB` | `0` | `100` | 剩余空间低于该值（GB）时触发清理旧文件；`0` 关闭 |
+| `MIN_FREE_SPACE_PERCENT` | `0` | `10` | 剩余空间低于该百分比时触发清理；`0` 关闭 |
+| `RETENTION_INTERVAL_SECONDS` | `3600` | `3600` | 保留/水位清理运行间隔（高级） |
+| `RETENTION_TEMP_MAX_AGE_SECONDS` | `3600` | `3600` | `cache/` 等残留临时文件的清理阈值（高级） |
+
+行为：
+
+- **代码默认值全部为 0（关闭自动删除）**，避免升级时意外删档；`.env.example` 与 Compose 采用推荐值，复制/使用后会启用清理。请按自己的容量和保留需求调整；升级前请阅读“升级注意”。
+- 按时间清理：先删除结束时间早于录像保留期的分片（连同对应 sidecar 与数据库记录），再删除早于事件保留期的非待处理事件（片段、缩略图与数据库记录），最后删除早于导出保留期的已结束导出（非排队/运行中；输出文件与日志）。
+- 磁盘水位：目标剩余空间 = `max(MIN_FREE_SPACE_GB, 磁盘总容量 × MIN_FREE_SPACE_PERCENT%)`。剩余空间低于目标时，依次清理最旧的录像分片 → 最旧的已结束导出 → 最旧的非待处理事件，每删一项就重新检查剩余空间，直到达到目标或没有可删文件。**保留天数为 0 只关闭“按时间”清理；只要 `MIN_FREE_SPACE_GB`/`MIN_FREE_SPACE_PERCENT` 仍大于 0，水位触发时仍会清理最旧文件**（两者都设为 0 才完全关闭自动清理）。
+- 保护规则：recorder 状态新鲜且在线时，`last_segment_path` 指向的当前分片不删；状态为 `recording`、或结束时间在 `max(SEGMENT_SECONDS, 60 秒)` 内的刚写完分片不删；与任何 `pending` 事件（片段或缩略图仍待处理）所需时间区间重叠的分片不删。正在写入的分片始终跳过。
+- 清理失败（文件删不掉、数据库更新失败等）会记录日志与 `retention_last_error`，不会让 Web 或 Worker 崩溃。分片/事件/导出只有在文件删除成功（或文件本就不存在）后才删除对应数据库记录；若某个文件删除失败，会保留数据库记录并在下次清理时重试（本次已删掉的其他文件会被跳过），避免出现“数据库已删、文件还在”的孤儿文件。
+- 残留临时文件（导出/事件片段/缩略图目录及 `cache/clips` 下名为 `.tmp-*` 或 `*.tmp` 且超过 `RETENTION_TEMP_MAX_AGE_SECONDS` 的文件）会被清理。
+- 当前磁盘/清理状态会出现在 `/api/health` 的附加字段中：`disk_free_bytes`、`disk_total_bytes`、`disk_free_percent`、`disk_low`、`disk_watermark_bytes`、`retention_enabled`、`retention_last_run_ms`、`retention_last_error`、`retention_last_deleted_segments/events/exports`、`retention_watermark_freed_bytes`。
+- 保留策略负责“按时间/空间删除”；索引器负责“文件被外部删除后标记 `missing`、恢复后回到 `available`”。两者配合：外部删除（如 TrueNAS 定时任务）不会留下可播放但不存在的幽灵录像。
+- **ZFS 快照提醒**：即使应用删除了旧录像，如果 ZFS 快照仍引用这些数据块，可用空间不会立即恢复。建议为录像使用独立 Dataset，并单独配置配额与快照策略/保留周期。
+- 真实容量估算（不含音频/其他开销）：2 Mbps ≈ 21.6 GB/天；4 Mbps ≈ 43.2 GB/天；8 Mbps ≈ 86.4 GB/天（约 2.6 TB/月）；12 Mbps ≈ 129.6 GB/天。请根据码率与保留天数规划数据集容量。
+
+## 索引与录像失效
+
+- 录像记录有状态：`available`（可用）、`missing`（文件缺失）、`corrupted`（文件仍在但无法探测）、`recording`（保留给正在写入的分片）。旧数据库会自动迁移补列/补字段，不需要删库；旧记录默认视为可用。
+- 文件被外部删除/移走后，索引器不会立刻清空索引，而是先标记 `missing`：连续 `INDEX_MISSING_CONFIRMATIONS`（默认 2）次扫描确认后才失效。文件恢复后会自动回到 `available`。近期录像的确认由增量扫描完成；较旧的录像只参与全量校验，因此可能需要更久（取决于 `INDEX_FULL_SCAN_INTERVAL_SECONDS`，默认 6 小时）。
+- 文件仍存在但 FFprobe 连续失败时，已有记录会标记为 `corrupted`，不参与正常播放/导出；文件可读后再恢复到 `available`。
+- 挂载异常保护：录像根目录或摄像头目录不可用、遍历出错、或“已有索引却一个文件都没扫描到”时，直接跳过失效处理；此外，若范围内已有至少 10 条索引而单次缺失候选超过 `INDEX_MISSING_MAX_RATIO`（默认 0.9）的比例，也视为挂载异常并跳过本次失效。这样 NAS 数据集临时掉线不会清空索引。
+- 索引器扫描策略：每 `INDEX_INTERVAL_SECONDS`（默认 30 秒）扫描近期目录（`INDEX_RECENT_DAYS`，默认 2 天）；全量校验最多每 `INDEX_FULL_SCAN_INTERVAL_SECONDS`（默认 21600 秒 = 6 小时）运行一次，避免长期对 10 万+ 文件每 30 秒全量遍历。可按需 `POST /api/rescan` 唤醒并强制立即执行一次全量扫描。
+- 每次扫描后，索引器会对相邻分片做边界吸附（`SEGMENT_BOUNDARY_SNAP_MS`，默认 100 ms）：差值在阈值内的起点对齐到上一段终点并保持时长，避免毫秒级抖动产生假缺口；更大缺口/重叠保持原样。该操作只改数据库索引时间轴，不改媒体文件；`0` 关闭。即使 `INDEX_ON_START=false`，索引器启动时也会对已有数据库执行一次吸附；增量扫描只处理近期范围及其前一个分片。
+- 主视频文件大小和修改时间不变时，后续补充的 sidecar JSON 时间信息也会触发重新索引。
+- 播放/导出遇到 `missing`/`corrupted` 片段会返回可解释错误或缺失区间，而不是假装成功。
 
 ## 环境变量
 
-常用项：
+常用项（代码默认值与 Compose/.env 推荐值不同处在表中注明；完整说明见 `.env.example` 与 `app/config.py`）：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `APP_ROLE` | `all` | `web` / `recorder` / `all` |
-| `RTSP_URL` | 空 | recorder 必需 |
+| `APP_ROLE` | `all` | `web` / `recorder` / `all`；Compose 按服务设置 |
+| `RTSP_URL` | 空 | recorder 必需；仅传给 recorder/all |
 | `CAMERA_ID` | `camera1` | 摄像头 ID |
 | `CAMERA_NAME` | `室内监控` | 网页显示名 |
 | `DATA_DIR` | `/data` | 容器内数据目录 |
 | `DATA_HOST_PATH` | `./data` | Compose 中 NAS 主机目录 |
 | `WEB_PORT` | `8080` | 主机暴露端口（容器内固定 8080） |
-| `SEGMENT_SECONDS` | `3600` | 录像切片秒数 |
-| `SEGMENT_AT_CLOCKTIME` | `false` | 按整点切分 |
-| `API_TOKEN` | 空 | 事件接口 Bearer Token |
-| `PLAYBACK_TRANSCODE` | `false` | 播放默认是否转码 |
-| `HLS_SEGMENT_SECONDS` | `4` | HLS 分片秒数 |
+| `API_TOKEN` | 空 | `POST /api/events` 的 Bearer Token；仅传给 web/all |
+| `SEGMENT_SECONDS` | `300` | 录像分片秒数（旧版 3600） |
+| `SEGMENT_AT_CLOCKTIME` | `false` | 按整点/整分切分 |
+| `RTSP_TIMEOUT_US` | `15000000` | RTSP socket 超时（微秒） |
+| `RECORD_AUDIO_MODE` | `auto` | `auto`/`copy`/`aac`/`none` |
+| `RECORD_AUDIO_BITRATE` | `64k` | 音频转 AAC 时的码率 |
+| `RECORD_FMP4` | `false` | 可选 fMP4（实验性，见“录像”） |
+| `RECORD_STALL_TIMEOUT_SECONDS` | `60` | 无文件写入的卡流判定 |
+| `INDEX_INTERVAL_SECONDS` | `30` | 索引扫描间隔 |
+| `INDEX_STABLE_SECONDS` | `15` | 文件稳定后才索引的等待 |
+| `INDEX_ON_START` | `true` | 启动时扫描 |
+| `INDEX_RECENT_DAYS` | `2` | 增量扫描的近期天数（高级） |
+| `INDEX_FULL_SCAN_INTERVAL_SECONDS` | `21600` | 全量校验周期（高级） |
+| `INDEX_MISSING_CONFIRMATIONS` | `2` | 标记 missing 前需连续确认的扫描次数（高级） |
+| `INDEX_MISSING_MAX_RATIO` | `0.9` | 范围内 ≥10 条索引且缺失候选超过该比例时视为挂载异常，跳过失效（高级） |
+| `SEGMENT_BOUNDARY_SNAP_MS` | `100` | 相邻分片边界差值 ≤ 该值时吸附为连续；`0` 关闭（仅改索引时间轴，高级） |
+| `INDEX_MISSING_MAX_RATIO` | `0.9` | 单次扫描缺失比例超过该值视为挂载异常，跳过失效（高级） |
+| `PLAYBACK_TRANSCODE` | `false` | 播放默认是否转码（可被请求显式覆盖） |
+| `TRANSCODE_HEIGHT` | `720` | 转码高度 |
+| `HLS_SEGMENT_SECONDS` | `4` | HLS 分片秒数（转码时同时作为 GOP 目标） |
+| `HLS_SESSION_TTL_SECONDS` | `1800` | HLS 会话有效期 |
 | `MAX_HLS_SESSIONS` | `2` | 最大同时 HLS 会话数 |
+| `MAX_PLAY_SECONDS` | `14400` | 单次播放最大时长 |
+| `MAX_EXPORT_SECONDS` | `14400` | 单次导出最大时长 |
+| `HLS_WAIT_SECONDS` | `45` | 复制模式等待首片超时 |
+| `HLS_TRANSCODE_WAIT_SECONDS` | `180` | 转码模式等待首片超时 |
 | `EVENT_CLIP_ENABLED` | `true` | 是否自动生成事件片段 |
 | `EVENT_CLIP_TRANSCODE` | `true` | 事件片段是否转 H.264 |
 | `EVENT_CLIP_HEIGHT` | `720` | 事件片段高度 |
-| `MAX_EXPORT_SECONDS` | `14400` | 单次导出最大时长 |
+| `RANGE_GAP_TOLERANCE_MS` | `500` | 缺口容忍（毫秒；旧版 3000） |
+| `CLIP_TIMEOUT_SECONDS` | `1800` | 单次导出/切片 FFmpeg 总超时 |
+| `EVENT_RETRY_BASE_SECONDS` | `30` | 事件重试基础退避（高级） |
+| `EVENT_RETRY_MAX_SECONDS` | `1800` | 事件重试最大退避（高级） |
+| `EVENT_MAX_RETRIES` | `20` | 事件最大重试次数（高级） |
+| `EVENT_MAX_WAIT_SECONDS` | `7200` | 事件等待录像的最长时间（高级） |
+| `EVENT_MISSING_CONFIRMATIONS` | `2` | 判定永久缺失前的确认次数（高级） |
+| `RECORD_RETENTION_DAYS` | `0`（代码）/ `60`（Compose/.env） | 录像保留天数，`0` 关闭 |
+| `EVENT_RETENTION_DAYS` | `0`（代码）/ `90`（Compose/.env） | 事件/片段/缩略图保留天数 |
+| `EXPORT_RETENTION_DAYS` | `0`（代码）/ `7`（Compose/.env） | 导出保留天数 |
+| `MIN_FREE_SPACE_GB` | `0`（代码）/ `100`（Compose/.env） | 磁盘水位（GB） |
+| `MIN_FREE_SPACE_PERCENT` | `0`（代码）/ `10`（Compose/.env） | 磁盘水位（百分比） |
+| `RETENTION_INTERVAL_SECONDS` | `3600` | 清理间隔（高级） |
+| `RETENTION_TEMP_MAX_AGE_SECONDS` | `3600` | 残留临时文件阈值（高级） |
+| `RECORDER_STATUS_MAX_AGE_SECONDS` | `15` | recorder 状态心跳过期阈值（健康接口与健康检查共用） |
+| `RECORDER_MAX_WRITE_AGE_SECONDS` | `30` | 最近录像写入过期阈值（健康接口与健康检查共用） |
+| `WORKER_HEARTBEAT_STALE_SECONDS` | `15` | Worker 心跳过期阈值（高级） |
+| `INDEXER_HEARTBEAT_STALE_SECONDS` | `120` | Indexer 心跳过期阈值（高级） |
+| `RECORDER_RESTART_DELAY_SECONDS` | `2` | 单容器录像子进程重启延迟（仅 all 模式） |
+| `RECORDER_MAX_RESTARTS` | `5` | 单容器窗口内最大重启次数（仅 all 模式） |
+| `RECORDER_RESTART_WINDOW_SECONDS` | `300` | 单容器重启计数窗口（仅 all 模式） |
+| `LOG_LEVEL` | `INFO` | 日志级别 |
 
-完整变量见 `.env.example` 与 `app/config.py`。
+其他已有变量（`RECORD_DIR`、`HLS_DIR`、`EXPORT_DIR`、`EVENT_DIR`、`CACHE_DIR`、`DB_PATH`、`WEB_HOST`、`FFMPEG_BIN`、`FFPROBE_BIN`、`TRANSCODE_PRESET`、`TRANSCODE_CRF`、`EXPORT_PRESET`、`EXPORT_CRF`、`EVENT_CLIP_PRESET`、`EVENT_CLIP_CRF` 等）见 `app/config.py`；Compose 未显式传递这些变量，使用代码默认值，如需修改请在对应服务的 `environment` 中自行添加。
+
+两份 Compose 的环境变量需保持一致（`docker-compose.all.yml` = web + recorder 的并集 + 单容器监督项）；修改后请对照检查，避免双容器与单容器行为不一致。
 
 ## 资源与部署建议
 
-- 4K HEVC 主码流录像用 `-c copy`，CPU/内存压力低；不要把 `SEGMENT_SECONDS` 调小到极端值来替代转码；
-- 浏览器播放 HEVC 的兼容性取决于客户端；NAS 转码 H.264 是 CPU 密集操作；
-- 事件片段转码、A/B 精确导出和 HLS 转码都会争用 CPU。本服务默认只有一个媒体任务 worker，一次只处理一个导出/事件片段；
-- J3455 这类低配 NAS 上建议保留 1 小时分片、关闭默认转码、按需转码；
-- 容器内 root 用户用于兼容 TrueNAS 挂载目录权限。若你需要非 root 运行，请在 NAS 上调整数据集权限后自行覆盖镜像用户。
+- 4K HEVC 主码流录像使用 `-c:v copy`，CPU/内存压力低；默认 300 秒分片，不要把 `SEGMENT_SECONDS` 调小到极端值来替代转码；
+- 音频 `auto` 只转音频（G.711 → AAC 64k），CPU 开销远低于视频转码；`copy` 可用于已确认兼容的场景；
+- 浏览器播放 HEVC 的兼容性取决于客户端；NAS 转码 H.264 是 CPU 密集操作；`PLAYBACK_TRANSCODE=false` 为默认，按需勾选转码；
+- 事件片段转码、A/B 精确导出和 HLS 转码都会争用 CPU。本服务只有一个媒体任务 Worker，一次只处理一个导出/事件片段，并对导出与事件公平调度；
+- J3455 这类低配 NAS 上建议：保持 5 分钟分片、关闭默认转码、按需转码；如转码等待过长，可调低 `HLS_TRANSCODE_WAIT_SECONDS` 或使用更低的 `TRANSCODE_HEIGHT`；
+- 审计报告给出的低配试运行参考（均为可选项，按需写入 `.env`）：`INDEX_STABLE_SECONDS=10`、`HLS_SESSION_TTL_SECONDS=600`、`MAX_HLS_SESSIONS=1`、`MAX_PLAY_SECONDS=7200`、`MAX_EXPORT_SECONDS=7200`、`INDEX_INTERVAL_SECONDS=30`；
+- 未实现 Intel Quick Sync/VAAPI 等硬件转码；4K HEVC → H.264 720p 的软件转码可能成为性能瓶颈；
+- 容器内 root 用户用于兼容 TrueNAS 挂载目录权限；若需非 root 运行，请调整数据集权限后自行覆盖镜像用户；
+- 建议为录像使用独立 ZFS Dataset，配置配额与快照策略，并将保留策略与快照保留周期对齐；
+- 正式上线前建议完成至少一次 24 小时连续录像、断流恢复、强制断电/重启、事件积压和磁盘水位测试。
 
-## 限制
+## 安全与访问控制
+
+- `API_TOKEN` 仅用于 `POST /api/events`；未设置时事件接口不鉴权。Web 页面、播放、导出接口没有登录鉴权，按设计仅用于可信局域网；
+- 不要把 `8080` 直接暴露到公网；如需远程访问，请在前方增加统一身份认证/反向代理与访问控制；
+- RTSP 密码、API Token 不写入代码、文档或日志；recorder 日志与 `last_error` 会脱敏 RTSP URL；健康检查脚本不输出 `last_error` 或 RTSP URL；
+- `.env` 已被 `.gitignore` 忽略；不要提交真实 `.env`。`.env.example` 中只有占位符，请勿填入真实凭据。
+
+## 限制与已知未验证项
+
+限制：
 
 - 当前版本只支持一个摄像头；
-- 不包含人物检测和 VLM 调用；
-- 没有自动清理旧录像或旧导出文件的保留策略；
-- Web 页面没有登录鉴权；
+- 不包含人物检测（YOLO）和 VLM 调用；caption API 是外部服务，由外部设备调用；本镜像只接收已生成的转述结果；
+- Web 页面没有登录鉴权（仅适合可信局域网）；
 - 默认使用 HLS，不使用 MPD/DASH；
-- 没有对 4K HEVC 浏览器的兼容性作保证，必要时使用转码模式或外部播放器；
-- 事件片段依赖主码流文件已写入完成并已建立索引，默认 1 小时分片下会有相应延迟。
+- 没有硬件转码（仅 libx264 软件编码）；
+- 原码流（copy）HLS 在带 HEVC B 帧的流上可能因重排序延迟产生时间偏移；当前 TP-Link 主码流为 HEVC Main、`has_b_frames=0`、PTS==DTS，不触发。更换为带 B 帧的码流且时间对齐敏感时请使用转码模式（转码播放/精确导出）并重新验证；
+- 不保证 4K HEVC 在所有浏览器可播放，必要时使用转码模式或外部播放器；
+- 事件片段依赖主码流文件已写入完成并已建立索引；300 秒分片下最大等待约 5 分钟加索引间隔；
+- Docker `unhealthy` 不会自动重启容器，需要外部告警/监控；
+- 异常强杀后的孤儿 FFmpeg 清理依赖能证明进程归属：`/proc` 不可用、cmdline 被隐藏、`CAMERA_ID`/输出路径模式变化，或 FFmpeg 由非 ffmpeg 包装器启动时不会杀进程，只记录残留风险（孤儿 FFmpeg 可能继续写文件；容器整体停止会结束它）；
+- 保留策略无法替代 ZFS 配额/快照管理；ZFS 快照仍引用旧数据时空间不会立即释放；
+- fMP4 为可选实验项，未验证前保持 `false`。
+
+**未验证项（正式上线前必须验收）**
+
+本次审计修复环境（以及审计报告环境）**没有可用的 Docker Engine**，因此以下项目没有实际执行，仅做了静态/逻辑验证：
+
+- Docker 镜像构建（`docker build`）、`docker compose up`、`docker compose -f docker-compose.all.yml up`；
+- 容器内 `HEALTHCHECK` 的真实执行与状态切换（web/recorder/all 三种角色、unhealthy→healthy 恢复、`/proc` 中 FFmpeg PID 检查）；
+- 容器重启/停止/信号处理、单容器录像子进程监督与重启上限、双容器升级时录像不中断；
+- 孤儿 FFmpeg 清理在真实 Linux/Docker 容器内的 `/proc/<pid>` 归属判定与终止路径（recorder 在 Windows 上做过杀进程/重启路径测试；容器内未验证）；
+- TrueNAS Dataset 挂载权限、root/非 root 运行、TrueNAS Custom App 是否支持 `build:`、ZFS 配额/快照对空间回收的影响；
+- 真实 TP-Link 摄像头（4K HEVC 主码流）与真实 G.711 A-law/μ-law 音频；HLS/导出定位与事件切片在真实 HEVC 上的正确性；
+- 带 B 帧的 HEVC 码流：当前 TP-Link 主码流实测为 HEVC Main、`has_b_frames=0`、PTS==DTS，不触发原码流 HLS 的重排延迟；若更换带 B 帧的码流，copy HLS 的时间对齐需重新验证，时间敏感场景请用转码；
+- 浏览器 HEVC 解码与转码播放体验、J3455 上的转码耗时；
+- 镜像内 Debian Bookworm 的 FFmpeg 5.1 系列与本地测试所用 FFmpeg 版本的行为差异（concat duration/seek、HEVC、G.711 转 AAC、缩略图回退等）；本地验证不能完全代替镜像内验证；
+- 24 小时以上连续录像、强制断电/容器强杀后的文件可读性、288 文件/天长期运行下的增量索引与保留清理效果；
+- fMP4 模式（`RECORD_FMP4=true`）未验证，默认关闭；
+- 磁盘写满、ZFS 快照占用、挂载临时失效时的保留/索引保护行为。
+
+已在本机完成的验证（无 Docker）：
+
+- 两份 Compose YAML 用 PyYAML 解析通过；环境变量键集合、默认值、健康检查配置、镜像/平台/卷/端口等用脚本逐项核对；
+- `scripts/healthcheck.py` 用模拟状态文件与本地 HTTP 服务做了 33 项自检（缺失/过期/离线/未录像/无写入/FFmpeg PID 死亡/HTTP 非 200/ok=false/worker/indexer 异常/角色组合等），全部通过；
+- Python 语法检查（`py_compile`）与 shell 脚本语法检查；
+- 无凭据扫描：`.env.example`、README、Compose、Dockerfile、`scripts/healthcheck.py` 中无真实凭据或 Token；
+- `tests/` 下由 QA 补充的自动化回归测试（不依赖 Docker；Docker 相关项按测试内说明跳过或静态校验）。
+
+> 审计报告的验证范围说明同样适用：FFmpeg 版本差异（本机验证所用版本 vs 镜像内 Debian Bookworm 的 FFmpeg 5.1 系列）、真实摄像头、真实 TrueNAS、4K HEVC 与长时间稳定性仍需在部署环境验收。
 
 ## 本地开发测试
 
@@ -305,3 +679,27 @@ python -m uvicorn app.web:app --host 0.0.0.0 --port 8080
 ```
 
 启动后访问 `/docs` 查看所有 API；事件接口可以从 `scripts/post_event.py` 发起一次测试请求。
+
+自动化回归测试（新增）：
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+测试覆盖录像音频模式、状态文件、concat 时长/缺口/重叠/导出校验、事件幂等/修订/队列公平性、索引失效与恢复、健康接口、分页、保留策略等；本机没有 Docker 时，Docker/Compose 相关项只做 YAML/脚本静态验证并在测试输出中标注跳过，不声称已运行容器。
+
+测试需要 PATH 中有 FFmpeg/FFprobe；HEVC 相关用例还要求 FFmpeg 带 libx265，否则自动跳过。默认不依赖真实摄像头、网络或 Docker。真实 RTSP 录制、硬杀恢复与孤儿清理用例默认跳过；把 `RTSP_TEST_DIR` 指向包含 `mediamtx` 可执行文件及 `alaw.mkv`/`mulaw.mkv`/`aac.mkv`/`noaudio.mkv` 样本的目录后可启用（测试只在本机回环地址起临时 RTSP 源，不访问真实摄像头）。Windows 下 tasklist/taskkill 相关用例只在 Windows 运行；Linux `/proc` 归属判定与 SIGTERM 行为仍需在目标容器/主机验证。
+
+单独检查健康检查脚本（容器外调试）：
+
+```bash
+# recorder 角色：读取 DATA_DIR/status/recorder.json
+APP_ROLE=recorder DATA_DIR=./data python scripts/healthcheck.py
+# web 角色：访问本机 WEB_PORT 的 /api/health
+APP_ROLE=web WEB_PORT=8080 python scripts/healthcheck.py
+# 单容器角色：两者都检查
+APP_ROLE=all DATA_DIR=./data WEB_PORT=8080 python scripts/healthcheck.py
+```
+
+脚本支持用 `--role`、`--data-dir`、`--port` 覆盖环境变量；在 Windows/开发机上没有 `/proc`，FFmpeg PID 存活检查会自动跳过，容器内（Linux）会实际检查 `/proc/<ffmpeg_pid>`。脚本还识别 `HEALTHCHECK_HOST`（默认 `127.0.0.1`）与 `HEALTH_HTTP_TIMEOUT_SECONDS`（默认 4 秒）；Compose 未显式传递，使用默认值即可（若修改了容器内 Web 监听地址，可在对应服务的 `environment` 中设置 `HEALTHCHECK_HOST`；Docker 健康检查的 `timeout` 需大于该 HTTP 超时）。

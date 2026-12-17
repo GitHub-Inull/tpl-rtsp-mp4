@@ -30,6 +30,59 @@
 
   <main>
     <section id="tab-playback" class="tab-panel">
+      <div class="card health-card" id="health-card">
+        <div class="card-head">
+          <h2>录像健康</h2>
+          <div class="health-head-right">
+            <span id="health-updated" class="muted health-updated">等待健康数据…</span>
+            <button id="refresh-health" class="text-button" type="button">刷新</button>
+          </div>
+        </div>
+        <div class="health-grid">
+          <div class="health-item">
+            <span class="health-label">摄像头</span>
+            <span class="health-value" id="health-recorder">—</span>
+            <span class="health-sub" id="health-recorder-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">录像</span>
+            <span class="health-value" id="health-recording">—</span>
+            <span class="health-sub" id="health-recording-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">最近写入</span>
+            <span class="health-value" id="health-last-write">—</span>
+            <span class="health-sub" id="health-last-write-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">最新录像</span>
+            <span class="health-value" id="health-latest">—</span>
+            <span class="health-sub" id="health-latest-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">磁盘剩余</span>
+            <span class="health-value" id="health-disk">—</span>
+            <span class="health-sub" id="health-disk-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">待处理任务</span>
+            <span class="health-value" id="health-pending">—</span>
+            <span class="health-sub" id="health-pending-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">媒体 Worker</span>
+            <span class="health-value" id="health-worker">—</span>
+            <span class="health-sub" id="health-worker-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">索引 Indexer</span>
+            <span class="health-value" id="health-indexer">—</span>
+            <span class="health-sub" id="health-indexer-sub" hidden></span>
+          </div>
+        </div>
+        <p id="health-note" class="health-note" hidden></p>
+      </div>
+
       <div class="card range-card">
         <div class="card-head">
           <h2>选择录像区间</h2>
@@ -50,10 +103,20 @@
             </select>
           </label>
         </div>
+        <div class="range-precision">
+          <label class="ms-field">开始毫秒
+            <input id="start-ms" type="number" min="0" max="999" step="1" inputmode="numeric" value="0">
+          </label>
+          <label class="ms-field">结束毫秒
+            <input id="end-ms" type="number" min="0" max="999" step="1" inputmode="numeric" value="0">
+          </label>
+          <span class="precision-note muted">0–999。事件“在回放中打开”会保留原始毫秒级 A/B 时间；播放与导出按毫秒提交。</span>
+        </div>
         <label class="check">
           <input id="transcode" type="checkbox">
-          兼容转码播放（H.264 720p，NAS CPU 压力较大）
+          <span id="transcode-label">兼容转码播放（H.264，NAS CPU 压力较大）</span>
         </label>
+        <p id="transcode-state" class="transcode-state"></p>
         <div class="actions">
           <button id="play-btn" class="primary">播放区间</button>
           <button id="export-fast">快速导出</button>
@@ -61,6 +124,7 @@
         </div>
         <p class="hint">
           快速模式使用原码流复制，起点会落在关键帧；精确模式会重新编码，按所选时间切边。
+          开始/结束时间支持毫秒精度（例如 700ms 的事件回放不会被取整）。
           浏览器无法直接解码 4K HEVC 时，可勾选兼容转码播放，但 J3455 上速度较慢。
         </p>
       </div>
@@ -75,10 +139,15 @@
 
       <div class="card">
         <div class="card-head">
-          <h2>导出任务</h2>
-          <button id="refresh-exports" class="text-button">刷新</button>
+          <h2>导出任务 <span id="exports-count" class="count-note muted"></span></h2>
+          <button id="refresh-exports" class="text-button" type="button">刷新</button>
         </div>
         <div id="export-list" class="job-list"></div>
+        <div id="exports-pager" class="pager" hidden>
+          <button id="exports-prev" type="button">上一页</button>
+          <span id="exports-page-info" class="pager-info muted"></span>
+          <button id="exports-next" type="button">下一页</button>
+        </div>
       </div>
     </section>
 
@@ -86,17 +155,22 @@
       <div class="events-toolbar">
         <div class="search-wrap">
           <input id="event-search" type="search" placeholder="搜索转述文字…">
-          <button id="event-search-btn" class="text-button">搜索</button>
+          <button id="event-search-btn" class="text-button" type="button">搜索</button>
         </div>
         <div class="events-toolbar-right">
           <span id="events-count" class="muted"></span>
-          <button id="refresh-events" class="text-button">刷新事件</button>
+          <button id="refresh-events" class="text-button" type="button">刷新事件</button>
         </div>
       </div>
       <div id="event-grid" class="event-grid"></div>
       <div id="events-empty" class="empty-state" hidden>
-        <p>暂无事件。</p>
-        <p class="muted">外部检测设备调用 POST /api/events 后，事件会出现在这里。</p>
+        <p id="events-empty-title">暂无事件。</p>
+        <p id="events-empty-detail" class="muted">外部检测设备调用 POST /api/events 后，事件会出现在这里。</p>
+      </div>
+      <div id="events-pager" class="pager" hidden>
+        <button id="events-prev" type="button">上一页</button>
+        <span id="events-page-info" class="pager-info muted"></span>
+        <button id="events-next" type="button">下一页</button>
       </div>
     </section>
   </main>

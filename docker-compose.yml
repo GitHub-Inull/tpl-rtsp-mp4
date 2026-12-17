@@ -1,3 +1,22 @@
+# Recommended two-container deployment for TrueNAS / Docker (linux/amd64).
+#
+#   web      - FastAPI/Web UI, SQLite, indexer, media worker, HLS, retention
+#   recorder - FFmpeg RTSP recorder only (keeps recording while web restarts)
+#
+# Both services share the same image tag and the same /data volume.  The
+# role-aware health check script (/app/scripts/healthcheck.py) reads APP_ROLE:
+#   web      -> GET /api/health (HTTP 200 + ok = database/worker/indexer)
+#   recorder -> /data/status/recorder.json (fresh, online, recording, writes)
+# APP_ROLE=all is only used by docker-compose.all.yml.
+#
+# Keep the environment blocks in this file and docker-compose.all.yml in sync.
+# Defaults for retention/space are the recommended values from .env.example;
+# the application's own defaults are 0 (disabled) to avoid surprise deletions.
+# "Advanced tuning" keys are wired with the application defaults; they can be
+# removed from this block if you do not need to override them.
+#
+# Never commit a real .env file.  Not verified against a live Docker/TrueNAS
+# daemon in this repository revision; see README "未验证项".
 services:
   web:
     image: tpl-rtsp-mp4:latest
@@ -16,11 +35,24 @@ services:
       CAMERA_ID: ${CAMERA_ID:-camera1}
       CAMERA_NAME: ${CAMERA_NAME:-室内监控}
       API_TOKEN: ${API_TOKEN:-}
-      SEGMENT_SECONDS: ${SEGMENT_SECONDS:-3600}
+      SEGMENT_SECONDS: ${SEGMENT_SECONDS:-300}
       SEGMENT_AT_CLOCKTIME: ${SEGMENT_AT_CLOCKTIME:-false}
+      # Indexing (recent directories are scanned incrementally; full scan is
+      # low-frequency and marks deleted recordings missing only after
+      # INDEX_MISSING_CONFIRMATIONS scans).
       INDEX_INTERVAL_SECONDS: ${INDEX_INTERVAL_SECONDS:-30}
       INDEX_STABLE_SECONDS: ${INDEX_STABLE_SECONDS:-15}
       INDEX_ON_START: ${INDEX_ON_START:-true}
+      INDEX_RECENT_DAYS: ${INDEX_RECENT_DAYS:-2}
+      INDEX_FULL_SCAN_INTERVAL_SECONDS: ${INDEX_FULL_SCAN_INTERVAL_SECONDS:-21600}
+      INDEX_MISSING_CONFIRMATIONS: ${INDEX_MISSING_CONFIRMATIONS:-2}
+      INDEX_MISSING_MAX_RATIO: ${INDEX_MISSING_MAX_RATIO:-0.9}
+      # Index-only boundary snap: adjacent segments whose start/end differ by
+      # <= this many ms are normalised to contiguous (real gaps/overlaps larger
+      # than this stay visible). 0 disables snapping.
+      SEGMENT_BOUNDARY_SNAP_MS: ${SEGMENT_BOUNDARY_SNAP_MS:-100}
+      # Browser playback.  POST /api/play with an explicit transcode flag
+      # overrides PLAYBACK_TRANSCODE; the UI checkbox is explicit too.
       HLS_SEGMENT_SECONDS: ${HLS_SEGMENT_SECONDS:-4}
       HLS_SESSION_TTL_SECONDS: ${HLS_SESSION_TTL_SECONDS:-1800}
       MAX_HLS_SESSIONS: ${MAX_HLS_SESSIONS:-2}
@@ -28,14 +60,51 @@ services:
       TRANSCODE_HEIGHT: ${TRANSCODE_HEIGHT:-720}
       MAX_PLAY_SECONDS: ${MAX_PLAY_SECONDS:-14400}
       MAX_EXPORT_SECONDS: ${MAX_EXPORT_SECONDS:-14400}
+      HLS_WAIT_SECONDS: ${HLS_WAIT_SECONDS:-45}
+      HLS_TRANSCODE_WAIT_SECONDS: ${HLS_TRANSCODE_WAIT_SECONDS:-180}
+      # Event clips / exports: gaps above RANGE_GAP_TOLERANCE_MS are rejected
+      # (never silently compressed); FFmpeg clip/export runs are killed after
+      # CLIP_TIMEOUT_SECONDS.
       EVENT_CLIP_ENABLED: ${EVENT_CLIP_ENABLED:-true}
       EVENT_CLIP_TRANSCODE: ${EVENT_CLIP_TRANSCODE:-true}
       EVENT_CLIP_HEIGHT: ${EVENT_CLIP_HEIGHT:-720}
+      RANGE_GAP_TOLERANCE_MS: ${RANGE_GAP_TOLERANCE_MS:-500}
+      CLIP_TIMEOUT_SECONDS: ${CLIP_TIMEOUT_SECONDS:-1800}
+      # Event worker retry/backoff (advanced tuning; defaults are the app's).
+      EVENT_RETRY_BASE_SECONDS: ${EVENT_RETRY_BASE_SECONDS:-30}
+      EVENT_RETRY_MAX_SECONDS: ${EVENT_RETRY_MAX_SECONDS:-1800}
+      EVENT_MAX_RETRIES: ${EVENT_MAX_RETRIES:-20}
+      EVENT_MAX_WAIT_SECONDS: ${EVENT_MAX_WAIT_SECONDS:-7200}
+      EVENT_MISSING_CONFIRMATIONS: ${EVENT_MISSING_CONFIRMATIONS:-2}
+      # Retention and disk watermark.  The values below are recommendations for
+      # .env.example; set 0 to disable automatic deletion of that category.
+      RECORD_RETENTION_DAYS: ${RECORD_RETENTION_DAYS:-60}
+      EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-90}
+      EXPORT_RETENTION_DAYS: ${EXPORT_RETENTION_DAYS:-7}
+      MIN_FREE_SPACE_GB: ${MIN_FREE_SPACE_GB:-100}
+      MIN_FREE_SPACE_PERCENT: ${MIN_FREE_SPACE_PERCENT:-10}
+      RETENTION_INTERVAL_SECONDS: ${RETENTION_INTERVAL_SECONDS:-3600}
+      RETENTION_TEMP_MAX_AGE_SECONDS: ${RETENTION_TEMP_MAX_AGE_SECONDS:-3600}
+      # Health check thresholds: shared with /api/health and the healthcheck
+      # script so web/recorder agree on what "online/recording" means.
+      RECORDER_STATUS_MAX_AGE_SECONDS: ${RECORDER_STATUS_MAX_AGE_SECONDS:-15}
+      RECORDER_MAX_WRITE_AGE_SECONDS: ${RECORDER_MAX_WRITE_AGE_SECONDS:-30}
+      WORKER_HEARTBEAT_STALE_SECONDS: ${WORKER_HEARTBEAT_STALE_SECONDS:-15}
+      INDEXER_HEARTBEAT_STALE_SECONDS: ${INDEXER_HEARTBEAT_STALE_SECONDS:-120}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ${DATA_HOST_PATH:-./data}:/data
     ports:
       - "${WEB_PORT:-8080}:8080"
+    healthcheck:
+      # APP_ROLE=web: API must answer HTTP 200 with ok=true (database, worker
+      # and indexer healthy). Recorder state is reported separately and is not
+      # part of the web container's health.
+      test: ["CMD", "python", "/app/scripts/healthcheck.py"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
     logging:
       driver: json-file
       options:
@@ -48,6 +117,9 @@ services:
     restart: unless-stopped
     init: true
     stop_grace_period: 30s
+    # Start order only: recording must not wait for the web container to be
+    # healthy, so this deliberately stays a plain depends_on (not
+    # condition: service_healthy).
     depends_on:
       - web
     environment:
@@ -56,12 +128,29 @@ services:
       DATA_DIR: /data
       CAMERA_ID: ${CAMERA_ID:-camera1}
       RTSP_URL: ${RTSP_URL:?Set RTSP_URL in .env}
-      SEGMENT_SECONDS: ${SEGMENT_SECONDS:-3600}
+      SEGMENT_SECONDS: ${SEGMENT_SECONDS:-300}
       SEGMENT_AT_CLOCKTIME: ${SEGMENT_AT_CLOCKTIME:-false}
       RTSP_TIMEOUT_US: ${RTSP_TIMEOUT_US:-15000000}
+      # Audio: auto = copy when MP4 can carry the codec (e.g. AAC), otherwise
+      # transcode audio only to AAC and always copy video; copy/aac/none force
+      # the mode.  RECORD_FMP4 is optional/experimental and defaults to false.
+      RECORD_AUDIO_MODE: ${RECORD_AUDIO_MODE:-auto}
+      RECORD_AUDIO_BITRATE: ${RECORD_AUDIO_BITRATE:-64k}
+      RECORD_FMP4: ${RECORD_FMP4:-false}
+      RECORD_STALL_TIMEOUT_SECONDS: ${RECORD_STALL_TIMEOUT_SECONDS:-60}
+      RECORDER_STATUS_MAX_AGE_SECONDS: ${RECORDER_STATUS_MAX_AGE_SECONDS:-15}
+      RECORDER_MAX_WRITE_AGE_SECONDS: ${RECORDER_MAX_WRITE_AGE_SECONDS:-30}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ${DATA_HOST_PATH:-./data}:/data
+    healthcheck:
+      # APP_ROLE=recorder: /data/status/recorder.json must be fresh, online,
+      # recording=true, with a live ffmpeg pid and a recent recording write.
+      test: ["CMD", "python", "/app/scripts/healthcheck.py"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
     logging:
       driver: json-file
       options:

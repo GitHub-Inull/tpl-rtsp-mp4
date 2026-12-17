@@ -6,7 +6,7 @@ import hmac
 import json
 import logging
 import mimetypes
-import shutil
+import os
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -24,10 +24,12 @@ from .indexer import RecordingIndexer
 from .media import (
     HlsBusyError,
     HlsManager,
+    HlsTimeoutError,
     MediaError,
     RangeUnavailableError,
     resolve_range,
 )
+from .retention import RetentionManager, read_recorder_status, recorder_status_fresh
 from .utils import now_ms, parse_time_value
 from .worker import MediaWorker
 
@@ -40,6 +42,7 @@ db.init()
 hls_manager = HlsManager(settings, db)
 indexer = RecordingIndexer(settings, db)
 worker = MediaWorker(settings, db, hls_manager)
+retention = RetentionManager(settings, db)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -51,10 +54,12 @@ async def lifespan(app: FastAPI):
     hls_manager.cleanup_startup()
     indexer.start()
     worker.start()
+    retention.start()
     LOGGER.info("NAS service ready camera=%s data=%s", settings.camera_id, settings.data_dir)
     try:
         yield
     finally:
+        retention.stop()
         indexer.stop()
         worker.stop()
         hls_manager.close_all()
@@ -63,7 +68,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Trip RTSP / MP4 Archive Service",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -77,7 +82,9 @@ class PlayRequest(BaseModel):
     camera_id: str | None = None
     start: Any
     end: Any
-    transcode: bool = False
+    # None => use PLAYBACK_TRANSCODE; explicit False disables transcode even
+    # when the environment default is enabled.
+    transcode: bool | None = None
 
 
 class ExportRequest(BaseModel):
@@ -178,6 +185,11 @@ def _event_payload(row: dict) -> dict:
         "has_thumbnail": has_thumbnail,
         "thumbnail_url": f"/api/events/{event_id}/thumbnail" if has_thumbnail else None,
         "clip_url": f"/api/events/{event_id}/clip" if has_clip else None,
+        "revision": int(row.get("revision") or 1),
+        "retry_count": int(row.get("retry_count") or 0),
+        "next_retry_at_ms": row.get("next_retry_at_ms"),
+        "last_attempt_ms": row.get("last_attempt_ms"),
+        "failure_reason": row.get("failure_reason"),
         "created_at_ms": row.get("created_at_ms"),
         "updated_at_ms": row.get("updated_at_ms"),
     }
@@ -201,11 +213,13 @@ def _export_payload(row: dict) -> dict:
         "created_at_ms": row.get("created_at_ms"),
         "started_at_ms": row.get("started_at_ms"),
         "finished_at_ms": row.get("finished_at_ms"),
+        "actual_start_ms": row.get("actual_start_ms"),
+        "actual_end_ms": row.get("actual_end_ms"),
         "download_url": download_url,
     }
 
 
-def _save_thumbnail(event_id: str, encoded: str) -> Path:
+def _save_thumbnail(encoded: str) -> Path:
     text = encoded.strip()
     if text.startswith("data:"):
         _, _, text = text.partition(",")
@@ -229,9 +243,36 @@ def _save_thumbnail(event_id: str, encoded: str) -> Path:
 
     thumb_dir = settings.event_dir / "thumbnails"
     thumb_dir.mkdir(parents=True, exist_ok=True)
-    path = thumb_dir / f"{event_id}{suffix}"
-    path.write_bytes(raw)
+    # Each uploaded thumbnail gets its own file so a concurrent/older event
+    # revision can never overwrite a newer one. Written atomically.
+    path = thumb_dir / f"{uuid.uuid4().hex}{suffix}"
+    temp_path = thumb_dir / f".tmp-{uuid.uuid4().hex}{suffix}"
+    try:
+        temp_path.write_bytes(raw)
+        os.replace(temp_path, path)
+    finally:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
     return path
+
+
+def _remove_old_thumbnail(previous_path: str | None) -> None:
+    if not previous_path:
+        return
+    path = Path(previous_path)
+    try:
+        event_root = settings.event_dir.resolve()
+        resolved = path.resolve()
+        resolved.relative_to(event_root)
+    except (OSError, ValueError):
+        return
+    try:
+        if resolved.is_file():
+            resolved.unlink()
+    except OSError as exc:
+        LOGGER.warning("could not remove replaced thumbnail %s: %s", path, exc)
 
 
 def _json_text(value: Any) -> str | None:
@@ -250,6 +291,122 @@ def _export_download_name(row: dict) -> str:
     return f"{row.get('camera_id', 'camera')}_{start}_{end}.mp4"
 
 
+# ---- health / recorder status helpers -----------------------------------
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _recorder_health(now: int) -> dict[str, Any]:
+    status = read_recorder_status(settings) or {}
+    fresh = recorder_status_fresh(
+        status, now=now, stale_seconds=settings.recorder_status_max_age_seconds
+    )
+    online = bool(fresh and status.get("online") is True)
+    updated_at_ms = _int_or_zero(status.get("updated_at_ms"))
+    last_write_at_ms = _int_or_zero(status.get("last_write_at_ms"))
+    max_write_age_ms = settings.recorder_max_write_age_seconds * 1000
+    recording = bool(
+        online
+        and status.get("recording") is True
+        and last_write_at_ms > 0
+        and (now - last_write_at_ms) <= max_write_age_ms
+    )
+    last_segment_path = str(status.get("last_segment_path") or "")
+    current_segment_bytes = 0
+    if online and last_segment_path:
+        try:
+            candidate = Path(last_segment_path)
+            if candidate.is_file():
+                current_segment_bytes = int(candidate.stat().st_size)
+        except OSError:
+            current_segment_bytes = 0
+    last_error = str(status.get("last_error") or "")
+    consecutive_failures = _int_or_zero(status.get("consecutive_failures"))
+    # The recorder keeps last_error after a successful reconnect (contract:
+    # "most recent FFmpeg failure"). Only surface it while the recorder is
+    # actually unhealthy so the UI does not show a stale error after recovery.
+    visible_error = (
+        last_error
+        if last_error and (not online or not recording or consecutive_failures > 0)
+        else ""
+    )
+    return {
+        "recorder_online": online,
+        "recording": recording,
+        "last_write_at_ms": last_write_at_ms,
+        "current_segment_bytes": current_segment_bytes,
+        "recorder_updated_at_ms": updated_at_ms,
+        "recorder_last_error": visible_error,
+        "recorder_last_error_history": last_error,
+        "recorder_last_error_at_ms": _int_or_zero(status.get("last_error_at_ms")),
+        "recorder_consecutive_failures": consecutive_failures,
+        "recorder_next_retry_at_ms": _int_or_zero(status.get("next_retry_at_ms")),
+        "last_segment_path": last_segment_path,
+        "last_segment_started_at_ms": _int_or_zero(status.get("last_segment_started_at_ms")),
+        "ffmpeg_pid": _int_or_zero(status.get("ffmpeg_pid")),
+    }
+
+
+def _health_payload() -> dict[str, Any]:
+    """Health snapshot shared by /api/health and /api/status.
+
+    ``ok`` reflects the web service's own responsibilities: database reachable
+    and both background threads alive with fresh heartbeats. Recorder health is
+    reported separately (``recorder_online`` / ``recording``) so web-only
+    containers are not marked unhealthy merely because the camera/recorder is
+    down, while Docker health checks for recorder/all-in-one can combine both.
+    """
+    now = now_ms()
+    database_ok = False
+    try:
+        database_ok = db.ping()
+    except Exception:
+        LOGGER.exception("health database ping failed")
+    latest_end: int | None = None
+    pending_events = 0
+    pending_exports = 0
+    if database_ok:
+        try:
+            pending_events = db.count_pending_events()
+            pending_exports = db.count_pending_exports()
+            latest_end = db.latest_segment_end(settings.camera_id)
+        except Exception:
+            LOGGER.exception("health database query failed")
+            database_ok = False
+    indexer_fields = indexer.health_fields(now)
+    worker_fields = worker.health_fields(now)
+    retention_fields = retention.health_fields()
+    recorder_fields = _recorder_health(now)
+    payload: dict[str, Any] = {
+        "ok": bool(
+            database_ok
+            and worker_fields["worker_healthy"]
+            and indexer_fields["indexer_healthy"]
+        ),
+        "camera_id": settings.camera_id,
+        "database": bool(database_ok),
+    }
+    payload.update(recorder_fields)
+    payload.update(
+        {
+            "last_segment_end_ms": int(latest_end or 0),
+            "latest_end_ms": int(latest_end) if latest_end is not None else None,
+            "pending_events": int(pending_events),
+            "pending_exports": int(pending_exports),
+        }
+    )
+    payload.update(indexer_fields)
+    payload.update(worker_fields)
+    payload.update(retention_fields)
+    payload["server_time_ms"] = now
+    return payload
+
+
 # ---- basic / browser endpoints -----------------------------------------
 
 
@@ -260,7 +417,9 @@ def index_page():
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "camera_id": settings.camera_id}
+    # Always HTTP 200 while the web process can answer; health checks inspect
+    # the JSON fields (ok / database / recorder_online / ...).
+    return _health_payload()
 
 
 @app.get("/api/info")
@@ -273,27 +432,25 @@ def info():
         "segment_seconds": settings.segment_seconds,
         "event_clip_enabled": settings.event_clip_enabled,
         "playback_transcode_default": settings.playback_transcode,
+        "transcode_height": settings.transcode_height,
         "max_play_seconds": settings.max_play_seconds,
         "max_export_seconds": settings.max_export_seconds,
+        "range_gap_tolerance_ms": settings.range_gap_tolerance_ms,
         "api_token_configured": bool(settings.api_token),
     }
 
 
 @app.get("/api/status")
 def status():
-    return {
-        "ok": True,
-        "camera_id": settings.camera_id,
-        "latest_end_ms": db.latest_segment_end(settings.camera_id),
-        "indexer_last_scan_ms": indexer.last_scan_ms,
-        "indexer_last_error": indexer.last_error,
-        "server_time_ms": now_ms(),
-    }
+    # Backwards-compatible superset: old fields plus the rich health fields.
+    payload = _health_payload()
+    payload.setdefault("latest_end_ms", None)
+    return payload
 
 
 @app.post("/api/rescan")
 def rescan():
-    indexer.wake()
+    indexer.wake(full=True)
     return {"accepted": True}
 
 
@@ -308,12 +465,13 @@ def coverage(
         raise HTTPException(status_code=422, detail="to must be after from")
     segments = db.segments_overlapping(settings.camera_id, start_ms, end_ms)
     merged: list[dict] = []
+    tolerance = max(0, settings.range_gap_tolerance_ms)
     for segment in segments:
         start = max(start_ms, int(segment["start_ms"]))
         end = min(end_ms, int(segment["end_ms"]))
         if end <= start:
             continue
-        if merged and start <= merged[-1]["end_ms"] + 3000:
+        if merged and start <= merged[-1]["end_ms"] + tolerance:
             merged[-1]["end_ms"] = max(merged[-1]["end_ms"], end)
         else:
             merged.append({"start_ms": start, "end_ms": end})
@@ -338,6 +496,8 @@ def play(body: PlayRequest):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HlsBusyError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except HlsTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except MediaError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -391,22 +551,37 @@ def hls_file(session_id: str, filename: str):
 # ---- exports ------------------------------------------------------------
 
 
-@app.post("/api/exports")
-def create_export(body: ExportRequest):
-    camera_id = _camera_id(body.camera_id)
-    start_ms, end_ms = _parse_range(body.start, body.end, settings.max_export_seconds)
+def _validate_export_range(camera_id: str, start_ms: int, end_ms: int, exact: bool) -> None:
     try:
-        resolve_range(db, camera_id, start_ms, end_ms)
+        resolve_range(
+            db,
+            camera_id,
+            start_ms,
+            end_ms,
+            tolerance_ms=settings.range_gap_tolerance_ms,
+            exact=exact,
+        )
     except RangeUnavailableError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except MediaError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    import uuid as _uuid
 
-    job_id = _uuid.uuid4().hex
+@app.post("/api/exports")
+def create_export(body: ExportRequest):
+    camera_id = _camera_id(body.camera_id)
+    start_ms, end_ms = _parse_range(body.start, body.end, settings.max_export_seconds)
+    exact = bool(body.exact)
+    _validate_export_range(camera_id, start_ms, end_ms, exact)
+
+    job_id = uuid.uuid4().hex
     output_path = settings.export_dir / f"{job_id}.mp4"
     log_path = settings.export_dir / f"{job_id}.log"
+    # Insert the job in a non-claimable "validating" state first.  Retention
+    # protects the source range of validating/queued exports, so the re-check
+    # below is race-free: a source deleted between the first check and the
+    # insert is caught here, and a source deleted afterwards is protected by
+    # the job row itself.
     db.create_export_job(
         {
             "id": job_id,
@@ -418,16 +593,32 @@ def create_export(body: ExportRequest):
             "output_path": str(output_path),
             "log_path": str(log_path),
             "created_at_ms": now_ms(),
-        }
+        },
+        status="validating",
     )
+    try:
+        _validate_export_range(camera_id, start_ms, end_ms, exact)
+    except HTTPException:
+        db.delete_export_job(job_id)
+        raise
+    db.update_export_job(job_id, {"status": "queued"})
     worker.wake()
     job = db.get_export_job(job_id)
     return _export_payload(job) if job else {"id": job_id}
 
 
 @app.get("/api/exports")
-def list_exports(limit: int = Query(default=50, ge=1, le=200)):
-    return {"items": [_export_payload(row) for row in db.list_export_jobs(limit=limit)]}
+def list_exports(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    rows = db.list_export_jobs(limit=limit, offset=offset)
+    return {
+        "items": [_export_payload(row) for row in rows],
+        "limit": limit,
+        "offset": offset,
+        "total": db.count_export_jobs(),
+    }
 
 
 @app.get("/api/exports/{job_id}")
@@ -463,87 +654,60 @@ def ingest_event(body: EventIn):
     camera_id = _camera_id(body.camera_id)
     start_ms, end_ms = _parse_range(body.start, body.end, settings.max_export_seconds)
     external_id = (body.event_id or body.external_id or "").strip() or None
+    provided = set(body.model_fields_set)
 
     encoded_thumbnail = body.thumbnail_base64 or body.thumbnail
-    existing = db.find_event_by_external(camera_id, external_id) if external_id else None
-    event_id = existing["id"] if existing else uuid.uuid4().hex
-
     thumbnail_path: str | None = None
     if encoded_thumbnail:
-        thumbnail_path = str(_save_thumbnail(event_id, encoded_thumbnail))
+        thumbnail_path = str(_save_thumbnail(encoded_thumbnail))
 
     payload_for_raw = body.model_dump(exclude={"thumbnail", "thumbnail_base64"}, exclude_none=True)
     raw_json = json.dumps(payload_for_raw, ensure_ascii=False, default=str)[:200000]
 
-    caption_json = _json_text(body.caption_json)
-
-    if existing:
-        fields: dict[str, Any] = {"updated_at_ms": now_ms(), "raw_json": raw_json}
-        if body.caption is not None:
-            fields["caption"] = body.caption
-            fields["caption_json"] = caption_json
-            fields["model"] = body.model
-            fields["prompt_version"] = body.prompt_version
-        if body.person_count is not None:
-            fields["person_count"] = body.person_count
-        if body.confidence is not None:
-            fields["confidence"] = body.confidence
-        if body.source is not None:
-            fields["source"] = body.source
-        if start_ms != int(existing["detection_start_ms"]) or end_ms != int(existing["detection_end_ms"]):
-            fields.update(
-                {
-                    "detection_start_ms": start_ms,
-                    "detection_end_ms": end_ms,
-                    "clip_start_ms": start_ms,
-                    "clip_end_ms": end_ms,
-                    "clip_status": "pending" if settings.event_clip_enabled else "disabled",
-                    "clip_path": None,
-                    "clip_error": None,
-                }
-            )
-            if existing.get("thumbnail_source") != "external":
-                fields.update({"thumbnail_path": None, "thumbnail_status": "pending"})
-        if thumbnail_path:
-            fields.update(
-                {
-                    "thumbnail_path": thumbnail_path,
-                    "thumbnail_status": "ready",
-                    "thumbnail_source": "external",
-                }
-            )
-        db.update_event(event_id, fields)
-        created = False
-    else:
-        data = {
-            "id": event_id,
-            "camera_id": camera_id,
-            "external_id": external_id,
-            "source": body.source,
-            "detection_start_ms": start_ms,
-            "detection_end_ms": end_ms,
-            "clip_start_ms": start_ms,
-            "clip_end_ms": end_ms,
-            "clip_status": "pending" if settings.event_clip_enabled else "disabled",
-            "thumbnail_path": thumbnail_path,
-            "thumbnail_status": "ready" if thumbnail_path else "pending",
-            "thumbnail_source": "external" if thumbnail_path else None,
-            "caption": body.caption,
-            "caption_json": caption_json,
-            "model": body.model,
-            "prompt_version": body.prompt_version,
-            "person_count": body.person_count,
-            "confidence": body.confidence,
-            "raw_json": raw_json,
-            "created_at_ms": now_ms(),
-            "updated_at_ms": now_ms(),
+    data: dict[str, Any] = {
+        "camera_id": camera_id,
+        "external_id": external_id,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "source": body.source,
+        "caption": body.caption,
+        "caption_json": _json_text(body.caption_json),
+        "model": body.model,
+        "prompt_version": body.prompt_version,
+        "person_count": body.person_count,
+        "confidence": body.confidence,
+        "raw_json": raw_json,
+        "thumbnail_path": thumbnail_path,
+    }
+    # caption / caption_json / model / prompt_version / person_count /
+    # confidence / source are updated independently, and only when the request
+    # actually carried that field (an omitted field never clears a stored one).
+    optional_provided = {
+        name
+        for name in provided
+        if name
+        in {
+            "caption",
+            "caption_json",
+            "model",
+            "prompt_version",
+            "person_count",
+            "confidence",
+            "source",
         }
-        db.insert_event(data)
-        created = True
-
+    }
+    result = db.ingest_event(
+        data,
+        optional_provided,
+        event_clip_enabled=settings.event_clip_enabled,
+    )
+    _remove_old_thumbnail(result.get("previous_thumbnail_path"))
     worker.wake()
-    row = db.get_event(event_id)
-    return {"created": created, "event": _event_payload(row) if row else {"id": event_id}}
+    row = result.get("row")
+    return {
+        "created": bool(result.get("created")),
+        "event": _event_payload(row) if row else {"id": result.get("id")},
+    }
 
 
 @app.get("/api/events")
@@ -557,6 +721,7 @@ def list_events(
         "items": [_event_payload(row) for row in rows],
         "limit": limit,
         "offset": offset,
+        "total": db.count_events(query=q),
     }
 
 

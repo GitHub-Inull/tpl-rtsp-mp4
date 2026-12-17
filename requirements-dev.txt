@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# Regression test runner and fixtures
+pytest==9.2.0
+# FastAPI / Starlette TestClient and local HTTP integration tests
+httpx==0.29.0
+# Parse Docker Compose files in deployment tests
+PyYAML==6.0.5

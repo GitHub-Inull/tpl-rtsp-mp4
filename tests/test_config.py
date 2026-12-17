@@ -1,0 +1,47 @@
+"""Configuration contract: safe code defaults, environment overrides and clamps."""
+
+import pytest
+
+from app.config import load_settings
+
+
+def test_defaults(backend_env):
+    s = load_settings()
+    assert s.db_path == backend_env / "app.db"
+    assert s.record_camera_dir == backend_env / "recordings" / "camera1"
+    assert s.segment_seconds == 300 and s.record_fmp4 is False
+    assert (s.record_audio_mode, s.record_audio_bitrate) == ("auto", "64k")
+    assert (s.segment_boundary_snap_ms, s.range_gap_tolerance_ms) == (100, 500)
+    assert s.clip_timeout_seconds == 1800
+    assert s.event_clip_enabled and s.event_clip_transcode
+    assert (s.event_retry_base_seconds, s.event_retry_max_seconds) == (30, 1800)
+    assert (s.event_max_retries, s.event_max_wait_seconds, s.event_missing_confirmations) == (20, 7200, 2)
+    assert (s.index_recent_days, s.index_full_scan_interval_seconds) == (2, 21600)
+    assert (s.index_missing_confirmations, s.index_missing_max_ratio) == (2, 0.9)
+    assert s.record_retention_days == s.event_retention_days == s.export_retention_days == 0
+    assert s.min_free_space_gb == s.min_free_space_percent == 0
+
+
+@pytest.mark.parametrize("key,value,expected", [
+    ("SEGMENT_SECONDS", "0", 5), ("SEGMENT_SECONDS", "  ", 300),
+    ("RECORD_FMP4", " YeS ", True), ("RECORD_AUDIO_MODE", " AAC ", "aac"),
+    ("RECORD_AUDIO_MODE", "unknown", "auto"), ("SEGMENT_BOUNDARY_SNAP_MS", "0", 0),
+    ("RANGE_GAP_TOLERANCE_MS", "-1", 0), ("INDEX_STABLE_SECONDS", "0", 2),
+    ("EVENT_RETRY_BASE_SECONDS", "-1", 0), ("EVENT_RETRY_MAX_SECONDS", "0", 0),
+    ("EVENT_MISSING_CONFIRMATIONS", "0", 1), ("EVENT_MAX_RETRIES", "-1", 1),
+    ("EVENT_MAX_WAIT_SECONDS", "-1", 0), ("INDEX_RECENT_DAYS", "0", 1),
+    ("INDEX_FULL_SCAN_INTERVAL_SECONDS", "0", 0), ("INDEX_MISSING_CONFIRMATIONS", "0", 1),
+    ("INDEX_MISSING_MAX_RATIO", "1.1", 1), ("INDEX_MISSING_MAX_RATIO", "-0.5", 0),
+    ("RECORD_RETENTION_DAYS", "-1", 0), ("EVENT_RETENTION_DAYS", "0.25", 0.25),
+    ("EXPORT_RETENTION_DAYS", "-7", 0), ("MIN_FREE_SPACE_GB", "-1", 0),
+    ("MIN_FREE_SPACE_PERCENT", "101", 100), ("MIN_FREE_SPACE_PERCENT", "-1", 0),
+])
+def test_boundaries(backend_env, monkeypatch, key, value, expected):
+    monkeypatch.setenv(key, value)
+    assert getattr(load_settings(), key.lower()) == expected
+
+
+def test_invalid_role_rejected(backend_env, monkeypatch):
+    monkeypatch.setenv("APP_ROLE", "invalid")
+    with pytest.raises(ValueError, match="APP_ROLE"):
+        load_settings()
