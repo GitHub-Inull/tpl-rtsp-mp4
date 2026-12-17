@@ -74,14 +74,16 @@ Recorder 定期（至少每 5 秒）原子写入：
   "last_write_at_ms": 0,
   "last_segment_path": "",
   "last_segment_started_at_ms": 0,
-  "last_error": ""
+  "last_error": "",
+  "last_error_at_ms": 0
 }
 ```
 
 - `online`：recorder 进程存活；
 - `recording`：FFmpeg 正在运行且最近有文件写入；
 - `last_write_at_ms`：当前或最近录像文件 mtime 的毫秒值；
-- `last_error`：最近一次 FFmpeg 失败原因（脱敏）；
+- `last_error`：最近一次 FFmpeg 失败原因（脱敏），**恢复后仍保留**，用于诊断；
+- `last_error_at_ms`：最后一次错误发生时间；
 - 正常退出时至少把 `online` 写成 false，或让 web 端根据 `updated_at_ms` 判定过期。
 
 ## 3. 媒体与时间轴（media）
@@ -178,11 +180,15 @@ duration 300.120
   "indexer_healthy": true,
   "worker_healthy": true,
   "indexer_last_scan_ms": 0,
-  "worker_last_heartbeat_ms": 0
+  "worker_last_heartbeat_ms": 0,
+  "recorder_last_error": "",
+  "recorder_last_error_history": "",
+  "recorder_last_error_at_ms": 0
 }
 ```
 
 - Recorder 状态从 `status/recorder.json` 读取并判断新鲜度；worker/indexer 心跳由本进程维护。
+- `recorder_last_error` 只在 recorder 离线、未录像或状态过期时暴露当前错误（用于前端红色告警）；`recorder_last_error_history` 始终保留最近一次错误供诊断，健康恢复后不应让前端长期显示红色错误。
 - `/api/health` 与 `/api/status` 保持兼容；`/api/health` 可被 Docker 健康检查使用。
 - 前端轮询使用新字段；页面长时间打开时录像状态要更新。
 
