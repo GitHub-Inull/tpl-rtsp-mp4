@@ -25,6 +25,7 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="playback">回放与导出</button>
+    <button class="tab" data-tab="segments">分片</button>
     <button class="tab" data-tab="events">事件</button>
   </nav>
 
@@ -118,13 +119,15 @@
         </label>
         <p id="transcode-state" class="transcode-state"></p>
         <div class="actions">
+          <button id="live-btn" class="primary" type="button">实时播放</button>
           <button id="play-btn" class="primary">播放区间</button>
           <button id="export-fast">快速导出</button>
           <button id="export-exact">精确导出</button>
         </div>
         <p class="hint">
-          快速模式使用原码流复制，起点会落在关键帧；精确模式会重新编码，按所选时间切边。
+          实时播放使用摄像头 RTSP 实时转成 HLS，默认使用子码流（需配置 LIVE_RTSP_URL）；
           开始/结束时间支持毫秒精度（例如 700ms 的事件回放不会被取整）。
+          快速模式使用原码流复制，起点会落在关键帧；精确模式会重新编码，按所选时间切边。
           浏览器无法直接解码 4K HEVC 时，可勾选兼容转码播放，但 J3455 上速度较慢。
         </p>
       </div>
@@ -132,7 +135,7 @@
       <div class="card player-card">
         <div class="video-stage">
           <video id="video" controls playsinline preload="metadata"></video>
-          <div id="player-placeholder" class="video-placeholder">选择 A–B 时间后在此播放</div>
+          <div id="player-placeholder" class="video-placeholder">正在连接实时预览…</div>
         </div>
         <div id="player-info" class="player-info muted"></div>
       </div>
@@ -148,6 +151,29 @@
           <span id="exports-page-info" class="pager-info muted"></span>
           <button id="exports-next" type="button">下一页</button>
         </div>
+      </div>
+    </section>
+
+    <section id="tab-segments" class="tab-panel" hidden>
+      <div class="events-toolbar segments-toolbar">
+        <div class="segments-toolbar-title">
+          <h2>录像分片</h2>
+          <span class="muted">按时间倒序 · 缩略图来自各分片</span>
+        </div>
+        <div class="events-toolbar-right">
+          <span id="segments-count" class="muted"></span>
+          <button id="refresh-segments" class="text-button" type="button">刷新分片</button>
+        </div>
+      </div>
+      <div id="segment-grid" class="segment-grid"></div>
+      <div id="segments-empty" class="empty-state" hidden>
+        <p id="segments-empty-title">暂无分片。</p>
+        <p id="segments-empty-detail" class="muted">录像索引完成后，MP4 分片会带时间与缩略图显示在这里。</p>
+      </div>
+      <div id="segments-pager" class="pager" hidden>
+        <button id="segments-prev" type="button">上一页</button>
+        <span id="segments-page-info" class="pager-info muted"></span>
+        <button id="segments-next" type="button">下一页</button>
       </div>
     </section>
 

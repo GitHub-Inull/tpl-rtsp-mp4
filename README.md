@@ -4,12 +4,14 @@
 
 - RTSP **主码流**录像（视频 `-c copy`；音频按兼容模式复制或只转音频为 AAC）；
 - 录像文件索引、A/B 时间段播放（带真实时长的 concat 清单）；
+- 主页面默认实时预览 RTSP（web 进程按需把 `LIVE_RTSP_URL` 转为 HLS；建议使用摄像头子码流）；
+- “分片”页按时间倒序展示已索引的 MP4 分片缩略图、起止时间、时长与大小；
 - 按 A/B 时间段导出 MP4（快速复制 / 精确重编码，均校验输出是否覆盖请求区间）；
 - 接收外部设备的人物检测结果和 VLM 转述结果（幂等、可修订、带重试队列）；
 - 事件列表（转述文字、时间、缩略图、事件片段）；
 - 录像健康状态、保留策略与磁盘水位清理。
 
-> **外部依赖说明**：本镜像**不包含 YOLO，不包含 VLM，也不调用转述模型 API**。人物检测在外部设备上完成；转述文字由外部设备调用它自己的 caption API 得到，然后通过 `POST /api/events` 提交给本服务。NAS 只负责录像、索引、切片、存储、清理和网页展示。摄像头子码流不进入本容器。外部检测设备使用子码流，本容器使用主码流。
+> **外部依赖说明**：本镜像**不包含 YOLO，不包含 VLM，也不调用转述模型 API**。人物检测在外部设备上完成；转述文字由外部设备调用它自己的 caption API 得到，然后通过 `POST /api/events` 提交给本服务。NAS 只负责录像、索引、切片、存储、清理、实时预览和网页展示。外部检测设备使用子码流；本容器**录像**使用主码流。实时预览可在 `.env` 中把 `LIVE_RTSP_URL` 指向子码流（推荐）或主码流，由 web 进程按需建立一个额外的 RTSP 连接并转为 HLS。
 
 ## 架构
 
@@ -25,9 +27,10 @@
                                                    索引器 / 媒体 Worker / HLS / 保留清理）
                                                           │
                                              播放 / 导出 / 事件片段 / 健康状态
+摄像头子码流（可选 LIVE_RTSP_URL）──> web 容器 live FFmpeg ──> 实时 HLS（默认首页播放）
 ```
 
-- **web**：Web/API、SQLite、索引器、媒体 Worker、HLS、事件/导出、保留清理；
+- **web**：Web/API、SQLite、索引器、媒体 Worker、HLS、实时预览 HLS、事件/导出、保留清理；
 - **recorder**：只运行 RTSP 录像。更新或重启 web 容器时录像不中断，这是推荐双容器的原因；
 - **all**：单容器模式，由 `app/entrypoint.py` 同时启动 Web 和录像子进程，并监督录像子进程（见“健康监控”）。
 
@@ -58,8 +61,8 @@
 
 ```bash
 cp .env.example .env
-# 编辑 .env：填写 RTSP_URL、DATA_HOST_PATH、API_TOKEN 等；
-# 保留策略默认是推荐值，不想自动清理请显式设为 0（见“升级注意”）。
+# 编辑 .env：填写 RTSP_URL（recorder 主码流）、LIVE_RTSP_URL（web 实时预览，建议子码流）、
+# DATA_HOST_PATH、API_TOKEN 等；保留策略默认是推荐值，不想自动清理请显式设为 0（见“升级注意”）。
 docker compose up -d --build
 ```
 
@@ -256,11 +259,17 @@ G.711 A-law/μ-law 在 `auto` 下会被转成 AAC，不再出现“不断失败�
 
 界面：
 
-- `回放与导出`：选择 A/B 时间；
+- 顶部标签顺序：`回放与导出`、`分片`、`事件`；
+- **主页面播放器默认播放 RTSP 实时 HLS**（静音自动播放；原生控件可开声音）；
+- `实时播放` 按钮（位于“播放区间”之前）：重新连接/切换到实时预览；浏览器允许时会先尝试带声音播放，被拦截则退回静音；
+- `分片` 标签：按开始时间倒序列出已索引的 `available` MP4 分片，显示缩略图、起止时间（本地时间）、时长、编码/分辨率/大小；可翻页、刷新，`在回放中打开` 会把该分片起止时间（含毫秒）填入回放；
+- `回放与导出`：选择 A/B 时间；页面打开时如果实时预览可用会自动进入直播，点击 A/B 播放前会切换到录像回放；
 - `播放区间`：按需生成 HLS 会话；
 - `快速导出`：原码流复制，起点落在关键帧；
 - `精确导出`：重新编码，按选定的 A/B 时间切边并校验输出；
-- `兼容转码播放` 复选框：显式控制本次播放是否转码，不再被环境变量默认值“强行开启”。
+- `兼容转码播放` 复选框：显式控制本次**录像回放**是否转码，不再被环境变量默认值“强行开启”；
+- 分片缩略图按需生成并缓存在 `cache/segment-thumbnails/`；每个分片第一次请求会调用一次 FFmpeg 抽帧，之后复用；
+- 实时预览使用 `settings.live_dir`（`/data/hls/live`）下的临时 HLS 会话，页面关闭/无访问后 `LIVE_IDLE_SECONDS`（默认 60 秒）自动停止；打开页面会重新启动。
 
 浏览器播放说明：
 
@@ -268,6 +277,9 @@ G.711 A-law/μ-law 在 `auto` 下会被转成 AAC，不再出现“不断失败�
 - 原码流（copy）HLS 对带 HEVC B 帧的流可能因重排序延迟产生时间偏移；当前 TP-Link 主码流实测为 HEVC Main、`has_b_frames=0`、PTS==DTS，不触发该问题。若将来更换为带 B 帧的码流且对 A/B 时间对齐敏感，请使用转码播放/精确导出并在真实摄像头上重新验证；
 - 如果不能播放，勾选“兼容转码播放”，NAS 会生成 H.264 720p HLS。J3455 上转码较慢，不建议作为常态；
 - HLS 转码会显式限制 GOP（关键帧间隔），让分片时长可控；
+- **实时预览**由 web 容器按需运行一个 FFmpeg，把 `LIVE_RTSP_URL` 转成 HLS。默认 `LIVE_TRANSCODE=true`，按 `TRANSCODE_HEIGHT` 上限缩放（例如子码流 640×360 不会被强行放大到 720p）；如果客户端能直接解码源码流，可设 `LIVE_TRANSCODE=false`。4K 主码流做实时转码在 J3455 上不可行，请在 `.env` 中把 `LIVE_RTSP_URL` 指向子码流；
+- 实时预览和录像主码流会各占一个摄像头 RTSP 连接；如果摄像头连接数限制导致断流，请降低预览并发或改用支持多连接的账号/配置；
+- 实时预览默认静音自动播放以兼容浏览器自动播放策略；需要声音请在播放器控件中取消静音，或点击“实时播放”；
 - 事件片段默认按 H.264 720p 生成，浏览器兼容性更好，但同样消耗 NAS CPU；
 - 快速导出是 stream copy，不能保证帧级精确（起点对齐关键帧）；精确导出会重编码并校验实际输出覆盖范围；
 - 缩略图在部分 MJPEG/色彩范围场景下会自动回退到兼容的提取路径（必要时输出 PNG），避免旧版本 FFmpeg 的编码错误导致缩略图一直失败。
@@ -290,7 +302,13 @@ G.711 A-law/μ-law 在 `auto` 下会被转成 AAC，不再出现“不断失败�
 ```text
 GET  /api/health      # 健康快照（见“健康监控”）
 GET  /api/status      # 与 /api/health 相同的丰富字段，兼容旧字段
-GET  /api/info        # 摄像头、分片、转码默认值等基础信息
+GET  /api/info        # 摄像头、分片、转码默认值、实时预览可用性等基础信息
+POST /api/live/start  # 启动/复用实时预览 HLS，返回 playlist_url/session_id
+GET  /api/live        # 实时预览状态（available/active/session_id/last_error）
+DELETE /api/live      # 停止实时预览
+GET  /live/{session_id}/{filename}  # 实时 HLS 播放列表/分片
+GET  /api/segments    ?limit=12&offset=0  # 分片列表（items/limit/offset/total）
+GET  /api/segments/{id}/thumbnail   # 分片缩略图（按需生成并缓存）
 POST /api/play        { "start": "...", "end": "...", "transcode": false }
 GET  /api/play/{id}
 DELETE /api/play/{id}
@@ -542,6 +560,7 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 |---|---|---|
 | `APP_ROLE` | `all` | `web` / `recorder` / `all`；Compose 按服务设置 |
 | `RTSP_URL` | 空 | recorder 必需；仅传给 recorder/all |
+| `LIVE_RTSP_URL` | 空（回退到 `RTSP_URL`） | web 实时预览源；Compose 只传给 web/all，建议使用摄像头子码流 |
 | `CAMERA_ID` | `camera1` | 摄像头 ID |
 | `CAMERA_NAME` | `室内监控` | 网页显示名 |
 | `DATA_DIR` | `/data` | 容器内数据目录 |
@@ -568,7 +587,12 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 | `TRANSCODE_HEIGHT` | `720` | 转码高度 |
 | `HLS_SEGMENT_SECONDS` | `4` | HLS 分片秒数（转码时同时作为 GOP 目标） |
 | `HLS_SESSION_TTL_SECONDS` | `1800` | HLS 会话有效期 |
-| `MAX_HLS_SESSIONS` | `2` | 最大同时 HLS 会话数 |
+| `MAX_HLS_SESSIONS` | `2` | 最大同时录像回放 HLS 会话数 |
+| `LIVE_TRANSCODE` | `true` | 实时预览是否转 H.264（`false` 时源码流复制，浏览器需支持） |
+| `LIVE_HLS_SEGMENT_SECONDS` | `2` | 实时预览 HLS 分片秒数 |
+| `LIVE_HLS_LIST_SIZE` | `6` | 实时预览保留的最近分片数（约 12 秒窗口） |
+| `LIVE_IDLE_SECONDS` | `60` | 无浏览器访问后自动停止实时 FFmpeg 的秒数 |
+| `LIVE_START_TIMEOUT_SECONDS` | `25` | 实时预览等待首个可播放分片的超时 |
 | `MAX_PLAY_SECONDS` | `14400` | 单次播放最大时长 |
 | `MAX_EXPORT_SECONDS` | `14400` | 单次导出最大时长 |
 | `HLS_WAIT_SECONDS` | `45` | 复制模式等待首片超时 |
@@ -606,6 +630,8 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 ## 资源与部署建议
 
 - 4K HEVC 主码流录像使用 `-c:v copy`，CPU/内存压力低；默认 300 秒分片，不要把 `SEGMENT_SECONDS` 调小到极端值来替代转码；
+- **实时预览建议使用子码流**：`.env` 中 `LIVE_RTSP_URL` 指向 `stream2`，`LIVE_TRANSCODE=true`；640×360 HEVC → H.264 在 J3455 上压力远小于 4K 主码流转码。不要把 `LIVE_RTSP_URL` 指向 4K 主码流并在低配 NAS 上开启实时转码；
+- 实时预览是一个额外的摄像头连接；如果摄像头连接数有限，请把 `LIVE_IDLE_SECONDS` 调小或避免多页面同时打开；
 - 音频 `auto` 只转音频（G.711 → AAC 64k），CPU 开销远低于视频转码；`copy` 可用于已确认兼容的场景；
 - 浏览器播放 HEVC 的兼容性取决于客户端；NAS 转码 H.264 是 CPU 密集操作；`PLAYBACK_TRANSCODE=false` 为默认，按需勾选转码；
 - 事件片段转码、A/B 精确导出和 HLS 转码都会争用 CPU。本服务只有一个媒体任务 Worker，一次只处理一个导出/事件片段，并对导出与事件公平调度；
@@ -628,6 +654,9 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 限制：
 
 - 当前版本只支持一个摄像头；
+- 实时预览和录像各占一个摄像头 RTSP 连接；`LIVE_RTSP_URL` 未配置时首页显示“实时预览未配置”，A/B 回放仍可用；
+- 实时预览依赖浏览器 HLS 与 H.264 转码；`LIVE_TRANSCODE=false` 时浏览器需要能解码源码流（例如 HEVC）；
+- 分片缩略图是首次访问时按需用 FFmpeg 抽帧生成的，4K 分片可能需要短暂等待；生成结果缓存后返回；
 - 不包含人物检测（YOLO）和 VLM 调用；caption API 是外部服务，由外部设备调用；本镜像只接收已生成的转述结果；
 - Web 页面没有登录鉴权（仅适合可信局域网）；
 - 默认使用 HLS，不使用 MPD/DASH；
@@ -650,6 +679,8 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 - 孤儿 FFmpeg 清理在真实 Linux/Docker 容器内的 `/proc/<pid>` 归属判定与终止路径（recorder 在 Windows 上做过杀进程/重启路径测试；容器内未验证）；
 - TrueNAS Dataset 挂载权限、root/非 root 运行、TrueNAS Custom App 是否支持 `build:`、ZFS 配额/快照对空间回收的影响；
 - 真实 TP-Link 摄像头（4K HEVC 主码流）与真实 G.711 A-law/μ-law 音频；HLS/导出定位与事件切片在真实 HEVC 上的正确性；
+- 实时预览在 Docker/TrueNAS/长时间断流下的自动重连、空闲停止、多客户端并发和摄像头连接数上限；本机已用真实 TP-Link 子码流验证 HLS 生成；
+- 分片缩略图在 4K HEVC/JPEG 色彩范围、并发请求和大量分片下的耗时与失败回退；本机仅验证了 API/缓存与真实子码流 HLS，未做 4K 批量缩略图压测；
 - 带 B 帧的 HEVC 码流：当前 TP-Link 主码流实测为 HEVC Main、`has_b_frames=0`、PTS==DTS，不触发原码流 HLS 的重排延迟；若更换带 B 帧的码流，copy HLS 的时间对齐需重新验证，时间敏感场景请用转码；
 - 浏览器 HEVC 解码与转码播放体验、J3455 上的转码耗时；
 - 镜像内 Debian Bookworm 的 FFmpeg 5.1 系列与本地测试所用 FFmpeg 版本的行为差异（concat duration/seek、HEVC、G.711 转 AAC、缩略图回退等）；本地验证不能完全代替镜像内验证；

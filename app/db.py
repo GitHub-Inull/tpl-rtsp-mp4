@@ -479,6 +479,60 @@ class Database:
         finally:
             conn.close()
 
+    def list_segments_page(
+        self,
+        camera_id: str,
+        *,
+        limit: int = 12,
+        offset: int = 0,
+        status: str | None = "available",
+    ) -> list[dict[str, Any]]:
+        """Newest-first segment page for the browser's 分片 view."""
+        conn = self.connect()
+        try:
+            if status is None:
+                rows = conn.execute(
+                    "SELECT * FROM segments WHERE camera_id = ? "
+                    "ORDER BY start_ms DESC, id DESC LIMIT ? OFFSET ?",
+                    (camera_id, int(limit), int(offset)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM segments WHERE camera_id = ? AND status = ? "
+                    "ORDER BY start_ms DESC, id DESC LIMIT ? OFFSET ?",
+                    (camera_id, status, int(limit), int(offset)),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def count_segments(self, camera_id: str, *, status: str | None = "available") -> int:
+        conn = self.connect()
+        try:
+            if status is None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM segments WHERE camera_id = ?",
+                    (camera_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM segments WHERE camera_id = ? AND status = ?",
+                    (camera_id, status),
+                ).fetchone()
+            return int(row["n"]) if row else 0
+        finally:
+            conn.close()
+
+    def get_segment_by_id(self, segment_id: int) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM segments WHERE id = ?", (int(segment_id),)
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
     def segments_older_than(
         self,
         camera_id: str,

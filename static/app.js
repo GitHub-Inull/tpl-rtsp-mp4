@@ -4,10 +4,13 @@ const $ = (id) => document.getElementById(id);
 
 const EVENTS_PAGE_SIZE = 24;
 const EXPORTS_PAGE_SIZE = 20;
+const SEGMENTS_PAGE_SIZE = 12;
 const EXPORTS_LEGACY_LIMIT = 50;
 const EVENTS_REFRESH_MS = 15000;
+const SEGMENTS_REFRESH_MS = 15000;
 const EXPORTS_POLL_MS = 1500;
 const HEALTH_POLL_MS = 5000;
+const LIVE_RETRY_MAX_MS = 30000;
 
 const state = {
   info: null,
@@ -15,8 +18,14 @@ const state = {
   hls: null,
   sessionId: null,
   bounds: null,
+  playerMode: 'idle',
+  playbackToken: 0,
+  liveSessionId: null,
+  liveRetryTimer: null,
+  liveRetryCount: 0,
   exportsTimer: null,
   eventsTimer: null,
+  segmentsTimer: null,
   healthTimer: null,
   searchTimer: null,
   toastTimer: null,
@@ -33,6 +42,9 @@ const state = {
   exportsRequestId: 0,
   exportsPaginationSupported: true,
   exportsLegacyMode: false,
+  segmentsOffset: 0,
+  segmentsTotal: null,
+  segmentsRequestId: 0,
   health: null,
   healthAt: null,
   healthError: null,
@@ -140,6 +152,17 @@ function formatRelative(ms, now = Date.now()) {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} 小时前`;
   return `${Math.floor(hours / 24)} 天前`;
+}
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes < 60) return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
 }
 
 function formatBytes(value) {
@@ -793,12 +816,15 @@ function updatePager(prefix, options) {
 }
 
 function changePage(kind, delta) {
-  const limit = kind === 'events' ? EVENTS_PAGE_SIZE : EXPORTS_PAGE_SIZE;
-  const key = kind === 'events' ? 'eventsOffset' : 'exportsOffset';
+  const limit =
+    kind === 'events' ? EVENTS_PAGE_SIZE : kind === 'segments' ? SEGMENTS_PAGE_SIZE : EXPORTS_PAGE_SIZE;
+  const key =
+    kind === 'events' ? 'eventsOffset' : kind === 'segments' ? 'segmentsOffset' : 'exportsOffset';
   const target = Math.max(0, state[key] + delta * limit);
   if (target === state[key]) return;
   state[key] = target;
   if (kind === 'events') loadEvents();
+  else if (kind === 'segments') loadSegments();
   else loadExports();
 }
 
@@ -1014,17 +1040,165 @@ async function createExport(exact) {
   }
 }
 
+// ---- segments (分片) ----------------------------------------------------
+
+function buildSegmentCard(seg) {
+  const card = document.createElement('article');
+  card.className = 'segment-card';
+
+  const media = document.createElement('div');
+  media.className = 'segment-media';
+  if (seg.thumbnail_url && seg.has_file) {
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = `分片 ${formatRangePrecise(seg.start_ms, seg.end_ms)} 缩略图`;
+    img.src = seg.thumbnail_url;
+    img.addEventListener('error', () => {
+      img.replaceWith(noThumb('缩略图不可用'));
+    });
+    media.appendChild(img);
+  } else {
+    media.appendChild(noThumb('无缩略图'));
+  }
+  const timeTag = document.createElement('span');
+  timeTag.className = 'event-time';
+  timeTag.textContent = formatClock(seg.start_ms);
+  media.appendChild(timeTag);
+  card.appendChild(media);
+
+  const body = document.createElement('div');
+  body.className = 'event-body';
+
+  const time = document.createElement('p');
+  time.className = 'segment-time';
+  time.textContent = formatRangePrecise(seg.start_ms, seg.end_ms);
+  body.appendChild(time);
+
+  const meta = document.createElement('div');
+  meta.className = 'segment-meta';
+  const parts = ['MP4'];
+  if (seg.video_codec) parts.push(String(seg.video_codec).toUpperCase());
+  if (seg.width && seg.height) parts.push(`${seg.width}×${seg.height}`);
+  parts.push(formatDuration(seg.duration_ms || seg.end_ms - seg.start_ms));
+  if (seg.size_bytes) parts.push(formatBytes(seg.size_bytes));
+  meta.textContent = parts.join(' · ');
+  body.appendChild(meta);
+
+  const actions = document.createElement('div');
+  actions.className = 'segment-actions';
+  const jump = document.createElement('button');
+  jump.type = 'button';
+  jump.textContent = '在回放中打开';
+  jump.title = '将分片起止时间填入回放并保留毫秒精度';
+  jump.addEventListener('click', () => {
+    setRangeInputs(seg.start_ms, seg.end_ms);
+    switchTab('playback');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    showToast('已填入分片时间，点击“播放区间”开始播放');
+  });
+  actions.appendChild(jump);
+  body.appendChild(actions);
+
+  card.appendChild(body);
+  return card;
+}
+
+function renderSegments(items) {
+  const grid = $('segment-grid');
+  grid.innerHTML = '';
+  const empty = $('segments-empty');
+  if (!items.length) {
+    if (empty) empty.hidden = false;
+    return;
+  }
+  if (empty) empty.hidden = true;
+  for (const seg of items) grid.appendChild(buildSegmentCard(seg));
+}
+
+function updateSegmentsMeta(count) {
+  const offset = state.segmentsOffset;
+  const total = state.segmentsTotal;
+  const totalKnown = typeof total === 'number';
+  $('segments-count').textContent = totalKnown
+    ? `共 ${total} 个分片`
+    : offset > 0 || count > 0
+      ? `已显示 ${offset + 1}–${offset + count} 个`
+      : '';
+  updatePager('segments', {
+    offset,
+    limit: SEGMENTS_PAGE_SIZE,
+    count,
+    total,
+    supported: true,
+  });
+}
+
+async function fetchSegments(quiet = false) {
+  const offset = state.segmentsOffset;
+  const limit = SEGMENTS_PAGE_SIZE;
+  const requestId = ++state.segmentsRequestId;
+  let data;
+  try {
+    data = await api(`/api/segments?limit=${limit}&offset=${offset}`);
+  } catch (err) {
+    if (requestId === state.segmentsRequestId && !quiet) {
+      showToast(`读取分片失败：${err.message}`, true);
+    }
+    return null;
+  }
+  if (requestId !== state.segmentsRequestId) return undefined;
+
+  const payload = data && typeof data === 'object' ? data : {};
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const total = typeof payload.total === 'number' ? payload.total : null;
+  const target = clampOffset(offset, limit, total, items.length);
+  if (target !== offset) {
+    state.segmentsOffset = target;
+    return fetchSegments(quiet);
+  }
+  state.segmentsTotal = total;
+  renderSegments(items);
+  updateSegmentsMeta(items.length);
+  return { items, total };
+}
+
+function loadSegments(quiet = false) {
+  return fetchSegments(quiet);
+}
+
 // ---- playback -----------------------------------------------------------
 
-function stopPlayback(showDefaultPlaceholder = true) {
-  if (state.hls) {
-    try {
-      state.hls.destroy();
-    } catch {
-      // ignore
-    }
-    state.hls = null;
+function clearLiveRetry() {
+  if (state.liveRetryTimer) {
+    clearTimeout(state.liveRetryTimer);
+    state.liveRetryTimer = null;
   }
+}
+
+function destroyHlsInstance() {
+  if (!state.hls) return;
+  try {
+    state.hls.destroy();
+  } catch {
+    // ignore
+  }
+  state.hls = null;
+}
+
+function resetVideoElement() {
+  const video = $('video');
+  video.onloadedmetadata = null;
+  video.onerror = null;
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+}
+
+function stopPlayback(showDefaultPlaceholder = true) {
+  clearLiveRetry();
+  state.playbackToken += 1;
+  destroyHlsInstance();
   if (state.sessionId) {
     fetch(`/api/play/${encodeURIComponent(state.sessionId)}`, {
       method: 'DELETE',
@@ -1032,11 +1206,15 @@ function stopPlayback(showDefaultPlaceholder = true) {
     }).catch(() => {});
     state.sessionId = null;
   }
-  const video = $('video');
-  video.pause();
-  video.removeAttribute('src');
-  video.load();
+  state.liveSessionId = null;
+  state.playerMode = 'idle';
   state.bounds = null;
+  resetVideoElement();
+  const liveButton = $('live-btn');
+  if (liveButton) {
+    liveButton.disabled = false;
+    liveButton.textContent = '实时播放';
+  }
   $('player-info').textContent = '';
   if (showDefaultPlaceholder) {
     setPlaceholder('选择 A–B 时间后在此播放');
@@ -1044,28 +1222,23 @@ function stopPlayback(showDefaultPlaceholder = true) {
 }
 
 function markPlayerError(message) {
-  if (state.hls) {
-    try {
-      state.hls.destroy();
-    } catch {
-      // ignore
-    }
-    state.hls = null;
-  }
-  if (state.sessionId) {
-    fetch(`/api/play/${encodeURIComponent(state.sessionId)}`, {
-      method: 'DELETE',
-      keepalive: true,
-    }).catch(() => {});
-    state.sessionId = null;
-  }
-  const video = $('video');
-  video.pause();
-  video.removeAttribute('src');
-  video.load();
-  state.bounds = null;
+  stopPlayback(false);
   setPlaceholder('无法播放该区间', message);
   showToast(message, true);
+}
+
+function playVideoBestEffort(autoMuted) {
+  const video = $('video');
+  if (autoMuted) video.muted = true;
+  const promise = video.play();
+  if (!promise || typeof promise.catch !== 'function') return;
+  promise.catch(() => {
+    // Autoplay with sound may be blocked; keep the picture playing muted.
+    if (!video.muted) {
+      video.muted = true;
+      video.play().catch(() => {});
+    }
+  });
 }
 
 function installVideoBounds(bounds) {
@@ -1094,6 +1267,130 @@ function installVideoBounds(bounds) {
   });
 }
 
+function scheduleLiveRetry() {
+  if (state.playerMode !== 'live' || state.liveRetryTimer) return;
+  const delay = Math.min(
+    LIVE_RETRY_MAX_MS,
+    2000 * Math.pow(2, Math.min(state.liveRetryCount, 4))
+  );
+  state.liveRetryCount += 1;
+  state.liveRetryTimer = setTimeout(() => {
+    state.liveRetryTimer = null;
+    if (state.playerMode !== 'live') return;
+    startLive(true);
+  }, delay);
+}
+
+function handleLiveFailure(message) {
+  if (state.playerMode !== 'live') return;
+  destroyHlsInstance();
+  state.liveSessionId = null;
+  state.bounds = null;
+  resetVideoElement();
+  setPlaceholder('实时预览中断，正在重连…', message || '');
+  scheduleLiveRetry();
+}
+
+async function startLive(auto = false) {
+  const retryCount = auto ? state.liveRetryCount : 0;
+  stopPlayback(false);
+  state.liveRetryCount = retryCount;
+  const token = state.playbackToken;
+  state.playerMode = 'live';
+  state.bounds = null;
+
+  const button = $('live-btn');
+  if (button) {
+    button.disabled = true;
+    button.textContent = '连接实时…';
+  }
+  setPlaceholder(
+    '正在连接实时预览…',
+    auto ? '默认播放摄像头 RTSP 直播' : '正在建立 HLS 实时流'
+  );
+  $('player-info').textContent = '';
+
+  const video = $('video');
+  try {
+    const response = await api('/api/live/start', { method: 'POST' });
+    if (token !== state.playbackToken || state.playerMode !== 'live') return;
+
+    state.liveSessionId = response.session_id || null;
+    state.bounds = null;
+    // Initial/default playback is muted so the browser can autoplay; the
+    // native controls let the viewer turn sound on. An explicit button click
+    // gets sound first and falls back to muted if the browser blocks it.
+    video.muted = !!auto;
+
+    if (state.hlsSupported) {
+      const hls = new window.Hls({
+        enableWorker: true,
+        lowLatencyMode: true,
+        backBufferLength: 30,
+      });
+      state.hls = hls;
+      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (token !== state.playbackToken || state.playerMode !== 'live') return;
+        hidePlaceholder();
+        state.liveRetryCount = 0;
+        playVideoBestEffort(auto);
+      });
+      hls.on(window.Hls.Events.ERROR, (_, data) => {
+        if (!data || !data.fatal) return;
+        if (token !== state.playbackToken || state.playerMode !== 'live') return;
+        let hint = '实时预览中断，正在重连…';
+        if (data.details === 'manifestParsingError' || data.type === 'mediaError') {
+          hint = '浏览器可能无法解码实时流，正在尝试重连…';
+        }
+        handleLiveFailure(hint);
+      });
+      hls.loadSource(response.playlist_url);
+      hls.attachMedia(video);
+    } else if (state.nativeHls) {
+      video.src = response.playlist_url;
+      video.onloadedmetadata = () => {
+        if (token !== state.playbackToken || state.playerMode !== 'live') return;
+        hidePlaceholder();
+        state.liveRetryCount = 0;
+        playVideoBestEffort(auto);
+      };
+      video.onerror = () => {
+        if (token !== state.playbackToken || state.playerMode !== 'live') return;
+        handleLiveFailure('浏览器无法播放实时 HLS');
+      };
+    } else {
+      throw new Error('当前浏览器不支持 HLS 播放');
+    }
+
+    $('player-info').textContent =
+      `实时预览 · ${response.transcode ? 'H.264 转码' : '原码流复制'}` +
+      (response.started_at_ms ? ` · 开始于 ${formatClock(response.started_at_ms)}` : '');
+  } catch (err) {
+    if (token !== state.playbackToken || state.playerMode !== 'live') return;
+    const message = err && err.message ? err.message : String(err);
+    const unavailable = message.includes('未配置') || message.includes('LIVE_RTSP_URL');
+    if (unavailable) {
+      state.playerMode = 'idle';
+      state.liveSessionId = null;
+      resetVideoElement();
+      setPlaceholder(
+        '实时预览未配置',
+        '请设置 LIVE_RTSP_URL（建议使用摄像头子码流），或选择 A–B 回放'
+      );
+      if (!auto) showToast(message, true);
+    } else {
+      setPlaceholder('实时预览连接失败，正在重试…', message);
+      if (!auto) showToast(`实时预览失败：${message}`, true);
+      scheduleLiveRetry();
+    }
+  } finally {
+    if (button && token === state.playbackToken) {
+      button.disabled = false;
+      button.textContent = '实时播放';
+    }
+  }
+}
+
 async function playRange() {
   let range;
   try {
@@ -1108,6 +1405,10 @@ async function playRange() {
   button.disabled = true;
   button.textContent = '准备播放…';
   stopPlayback(false);
+  state.liveRetryCount = 0;
+  const token = state.playbackToken;
+  state.playerMode = 'archive';
+  $('video').muted = false;
   setPlaceholder('正在生成 HLS 播放会话…', transcode ? '兼容转码模式，J3455 上可能需要较久' : '流复制模式');
   $('player-info').textContent = '';
 
@@ -1122,6 +1423,18 @@ async function playRange() {
         transcode,
       }),
     });
+
+    if (token !== state.playbackToken || state.playerMode !== 'archive') {
+      // The user switched to live/another playback while this session was
+      // being generated. Release the orphan server session.
+      if (response && response.session_id) {
+        fetch(`/api/play/${encodeURIComponent(response.session_id)}`, {
+          method: 'DELETE',
+          keepalive: true,
+        }).catch(() => {});
+      }
+      return;
+    }
 
     state.sessionId = response.session_id;
     const bounds = {
@@ -1141,14 +1454,16 @@ async function playRange() {
       });
       state.hls = hls;
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (token !== state.playbackToken || state.playerMode !== 'archive') return;
         hidePlaceholder();
         if (Number.isFinite(bounds.start)) {
           video.currentTime = bounds.start;
         }
-        video.play().catch(() => {});
+        playVideoBestEffort(false);
       });
       hls.on(window.Hls.Events.ERROR, (_, data) => {
         if (!data || !data.fatal) return;
+        if (token !== state.playbackToken || state.playerMode !== 'archive') return;
         if (!state.sessionId) return;
         let hint = '请确认 NAS 媒体服务正常，或换一个时间段重试。';
         if (data.details === 'manifestParsingError' || data.type === 'mediaError') {
@@ -1161,11 +1476,13 @@ async function playRange() {
     } else if (state.nativeHls) {
       video.src = playlistUrl;
       video.onloadedmetadata = () => {
+        if (token !== state.playbackToken || state.playerMode !== 'archive') return;
         hidePlaceholder();
         video.currentTime = bounds.start;
-        video.play().catch(() => {});
+        playVideoBestEffort(false);
       };
       video.onerror = () => {
+        if (token !== state.playbackToken || state.playerMode !== 'archive') return;
         markPlayerError('浏览器无法播放该 HLS（可能是 HEVC 编码）。');
       };
     } else {
@@ -1176,11 +1493,14 @@ async function playRange() {
     $('player-info').textContent =
       `请求 ${formatRangePrecise(range.start, range.end)} · 媒体起点 ${mediaStart !== null ? formatFullMs(mediaStart) : '未知'} · ${response.transcode ? 'H.264 转码' : '原码流复制'}`;
   } catch (err) {
+    if (token !== state.playbackToken || state.playerMode !== 'archive') return;
     setPlaceholder('无法播放该区间', err.message);
     showToast(`播放失败：${err.message}`, true);
   } finally {
-    button.disabled = false;
-    button.textContent = '播放区间';
+    if (token === state.playbackToken) {
+      button.disabled = false;
+      button.textContent = '播放区间';
+    }
   }
 }
 
@@ -1420,6 +1740,8 @@ function switchTab(name) {
   });
   if (name === 'events') {
     loadEvents();
+  } else if (name === 'segments') {
+    loadSegments();
   }
 }
 
@@ -1437,11 +1759,13 @@ function init() {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab));
   });
 
+  $('live-btn').addEventListener('click', () => startLive(false));
   $('play-btn').addEventListener('click', playRange);
   $('export-fast').addEventListener('click', () => createExport(false));
   $('export-exact').addEventListener('click', () => createExport(true));
   $('refresh-exports').addEventListener('click', () => loadExports());
   $('refresh-events').addEventListener('click', () => loadEvents());
+  $('refresh-segments').addEventListener('click', () => loadSegments());
   $('refresh-health').addEventListener('click', () => loadHealth());
   $('event-search-btn').addEventListener('click', () => resetSearchAndReload());
   $('event-search').addEventListener('input', () => {
@@ -1467,6 +1791,8 @@ function init() {
 
   $('events-prev').addEventListener('click', () => changePage('events', -1));
   $('events-next').addEventListener('click', () => changePage('events', 1));
+  $('segments-prev').addEventListener('click', () => changePage('segments', -1));
+  $('segments-next').addEventListener('click', () => changePage('segments', 1));
   $('exports-prev').addEventListener('click', () => changePage('exports', -1));
   $('exports-next').addEventListener('click', () => changePage('exports', 1));
 
@@ -1495,6 +1821,7 @@ function init() {
     if (document.hidden) return;
     loadHealth();
     if (state.activeTab === 'events') loadEvents(true);
+    if (state.activeTab === 'segments') loadSegments(true);
   });
 
   loadInfo();
@@ -1505,6 +1832,13 @@ function init() {
   state.eventsTimer = setInterval(() => {
     if (state.activeTab === 'events' && !document.hidden) loadEvents(true);
   }, EVENTS_REFRESH_MS);
+  state.segmentsTimer = setInterval(() => {
+    if (state.activeTab === 'segments' && !document.hidden) loadSegments(true);
+  }, SEGMENTS_REFRESH_MS);
+
+  // The main page opens on the RTSP live preview. Muted autoplay is allowed by
+  // browsers; the user can unmute or press 实时播放 to restart with sound.
+  startLive(true);
 }
 
 document.addEventListener('DOMContentLoaded', init);

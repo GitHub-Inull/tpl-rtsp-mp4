@@ -71,7 +71,8 @@ def test_explicit_unchecked_transcode(page):
     assert re.search(r'JSON\.stringify\(\{[^}]*,transcode(?::transcode)?,?\}', play)
 
 
-@pytest.mark.parametrize('kind,loader', [('events', 'loadEvents'), ('exports', 'fetchExports')])
+@pytest.mark.parametrize('kind,loader', [('events', 'loadEvents'), ('exports', 'fetchExports'),
+                                         ('segments', 'fetchSegments')])
 def test_pager_and_query(page, kind, loader):
     assert {f'{kind}-{suffix}' for suffix in ('pager', 'page-info', 'prev', 'next')} <= page.elements.keys()
     for button, delta in [('prev', -1), ('next', 1)]:
@@ -80,6 +81,37 @@ def test_pager_and_query(page, kind, loader):
     assert f'state.{kind}Offset' in code and 'payload.total' in code
     query = re.search(rf'/api/{kind}\?([^`]+)', code).group(1)
     assert {'limit=${limit}', 'offset=${offset}'} <= set(query.split('&'))
+
+
+def test_tabs_include_segments_after_playback_and_events(page):
+    html = (STATIC / 'index.html').read_text(encoding='utf-8')
+    tabs = re.findall(r'<button class="tab[^"]*" data-tab="([^"]+)">([^<]+)</button>', html)
+    assert tabs == [('playback', '回放与导出'), ('segments', '分片'), ('events', '事件')]
+    assert page.elements['segments-pager'] is not None
+    assert page.elements['segments-count'] is not None
+    assert {'tab-segments', 'segment-grid', 'segments-empty',
+            'segments-prev', 'segments-next', 'segments-page-info'} <= page.elements.keys()
+
+
+def test_live_default_button_and_playback_wiring(page):
+    html = (STATIC / 'index.html').read_text(encoding='utf-8')
+    assert html.index('id="live-btn"') < html.index('id="play-btn"')
+    assert page.elements['live-btn']['type'] == 'button'
+    init = function('init')
+    assert 'startLive(true)' in init
+    assert "$('live-btn').addEventListener('click',()=>startLive(false))" in init
+    start_live = function('startLive')
+    assert "api('/api/live/start'" in start_live
+    assert 'playVideoBestEffort' in start_live
+    assert 'state.playerMode=' in start_live
+    # Segment cards carry explicit timestamps and use the live-index thumbnail
+    # endpoint; the tab is loaded on demand and polled while active.
+    render = function('buildSegmentCard')
+    assert 'formatRangePrecise(seg.start_ms,seg.end_ms)' in render
+    assert 'seg.thumbnail_url' in render and 'formatDuration' in render
+    assert "loadSegments()" in function('switchTab')
+    assert 'SEGMENTS_REFRESH_MS' in function('init')
+    assert 'startLive(true)' in init
 
 
 def test_health_polling_and_dynamic_tiles(page):
