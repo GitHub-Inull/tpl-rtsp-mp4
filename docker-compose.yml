@@ -19,7 +19,7 @@
 # daemon in this repository revision; see README "未验证项".
 services:
   web:
-    image: tpl-rtsp-mp4:latest
+    image: ${IMAGE_REPO:-ghcr.io/github-inull/tpl-rtsp-mp4}:${IMAGE_TAG:-latest}
     platform: linux/amd64
     build:
       context: .
@@ -121,7 +121,7 @@ services:
         max-file: "3"
 
   recorder:
-    image: tpl-rtsp-mp4:latest
+    image: ${IMAGE_REPO:-ghcr.io/github-inull/tpl-rtsp-mp4}:${IMAGE_TAG:-latest}
     platform: linux/amd64
     restart: unless-stopped
     init: true
