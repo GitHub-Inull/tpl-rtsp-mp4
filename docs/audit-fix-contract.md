@@ -69,6 +69,7 @@ Recorder 定期（至少每 5 秒）原子写入：
   "camera_id": "camera1",
   "online": true,
   "recording": true,
+  "recorder_pid": 1233,
   "ffmpeg_pid": 1234,
   "updated_at_ms": 0,
   "last_write_at_ms": 0,
@@ -81,10 +82,23 @@ Recorder 定期（至少每 5 秒）原子写入：
 
 - `online`：recorder 进程存活；
 - `recording`：FFmpeg 正在运行且最近有文件写入；
+- `recorder_pid`：recorder Python 进程 PID（供启动时孤儿检查）；
 - `last_write_at_ms`：当前或最近录像文件 mtime 的毫秒值；
 - `last_error`：最近一次 FFmpeg 失败原因（脱敏），**恢复后仍保留**，用于诊断；
 - `last_error_at_ms`：最后一次错误发生时间；
 - 正常退出时至少把 `online` 写成 false，或让 web 端根据 `updated_at_ms` 判定过期。
+
+### 2.4 启动孤儿 FFmpeg 清理（防重复录像）
+
+当 recorder 进程本身被 SIGKILL（容器仍存活、supervisor 准备重启）时，旧 FFmpeg 子进程可能成为孤儿并继续写分片。Recorder 启动时必须：
+
+1. 读取旧 `recorder.json` 的 `recorder_pid` / `ffmpeg_pid`；
+2. 若旧 `recorder_pid` 仍存活则跳过清理（不要杀正在正常工作的 recorder）；
+3. 若旧 recorder 已死、旧 `ffmpeg_pid` 仍存活，并且能证明它是本项目的 FFmpeg（Linux 读取 `/proc/<pid>/cmdline`，必须同时匹配 ffmpeg 与当前录像输出路径/模式；Windows 至少核对 ffmpeg 映像及命令行），才终止旧进程并等待退出；
+4. 无法证明归属或平台不支持检查时，**不要杀**，只记录日志，保留 residual risk；
+5. 清理后继续正常启动。
+
+该逻辑必须有 kill/restart 路径测试，并在文档中说明残余风险。
 
 ## 3. 媒体与时间轴（media）
 
@@ -155,6 +169,13 @@ duration 300.120
 - 导出与事件处理要公平调度：持续有导出任务时，事件不能长期得不到处理。
 
 ### 4.4 索引、录像状态与健康
+
+**段边界连续性（新增）**：真实录制/索引会得到毫秒级的相邻分片边界差（媒体验证：+2/+8/+2 ms 缺口、−11/−35 ms 重叠）。精确事件切成要求 gap-free；若索引保留这些毫秒差，跨分片事件会错误地等待/失败。因此在索引层增加 `SEGMENT_BOUNDARY_SNAP_MS`（默认 100ms）：
+
+- 对按时间排序的可用分片，若 `|next.start_ms - prev.end_ms| <= snap`，将下一分片起点归一到上一分片终点（或等价地使二者连续）；
+- 超过 snap 的缺口/重叠不得悄悄归一，继续按缺口/重叠规则处理；
+- 归一化后更新 DB（以及 A/B 时间轴），必要时对已有 DB 做一次校正；
+- 必须测试“毫秒级边界差 → 连续时间轴 → 精确事件切成成功”和“大于 snap 的真实缺口不被归一”。
 
 - Indexer 需要：
   - 标记被删除的录像为 `missing`，多次扫描/挂载异常保护；
