@@ -2,6 +2,13 @@
 
 const $ = (id) => document.getElementById(id);
 
+const EVENTS_PAGE_SIZE = 24;
+const EXPORTS_PAGE_SIZE = 20;
+const EXPORTS_LEGACY_LIMIT = 50;
+const EVENTS_REFRESH_MS = 15000;
+const EXPORTS_POLL_MS = 1500;
+const HEALTH_POLL_MS = 5000;
+
 const state = {
   info: null,
   activeTab: 'playback',
@@ -10,20 +17,48 @@ const state = {
   bounds: null,
   exportsTimer: null,
   eventsTimer: null,
+  healthTimer: null,
   searchTimer: null,
   toastTimer: null,
   nativeHls: false,
   hlsSupported: false,
   loadedDefaults: false,
+  latestEndMs: null,
+  eventsOffset: 0,
+  eventsTotal: null,
+  eventsRequestId: 0,
+  eventsPaginationSupported: true,
+  exportsOffset: 0,
+  exportsTotal: null,
+  exportsRequestId: 0,
+  exportsPaginationSupported: true,
+  exportsLegacyMode: false,
+  health: null,
+  healthAt: null,
+  healthError: null,
+  healthRequestId: 0,
+  transcodeTouched: false,
 };
+
+// ---- formatting helpers -------------------------------------------------
 
 function pad(value) {
   return String(value).padStart(2, '0');
 }
 
+function padMs(value) {
+  const d = new Date(value);
+  return String(d.getMilliseconds()).padStart(3, '0');
+}
+
 function formatClock(ms) {
   const d = new Date(ms);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatClockMs(ms) {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${padMs(ms)}`;
 }
 
 function formatDate(ms) {
@@ -33,6 +68,10 @@ function formatDate(ms) {
 
 function formatFull(ms) {
   return `${formatDate(ms)} ${formatClock(ms)}`;
+}
+
+function formatFullMs(ms) {
+  return `${formatDate(ms)} ${formatClockMs(ms)}`;
 }
 
 function sameLocalDay(a, b) {
@@ -56,6 +95,66 @@ function formatRangeLong(startMs, endMs) {
   return `${formatFull(startMs)} – ${formatFull(endMs)}`;
 }
 
+function hasSubSecond(ms) {
+  const n = Math.round(Number(ms) || 0);
+  return ((n % 1000) + 1000) % 1000 !== 0;
+}
+
+// Keep the old whole-second look for whole-second ranges, but never hide
+// millisecond precision (e.g. a 700ms event window) when it is present.
+function formatRangePrecise(startMs, endMs) {
+  if (hasSubSecond(startMs) || hasSubSecond(endMs)) {
+    return `${formatFullMs(startMs)} – ${formatFullMs(endMs)}`;
+  }
+  return formatRangeLong(startMs, endMs);
+}
+
+function numberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function boolOrNull(value) {
+  if (value === true || value === false) return value;
+  return null;
+}
+
+function formatSafeRange(startMs, endMs) {
+  const start = numberOrNull(startMs);
+  const end = numberOrNull(endMs);
+  if (start === null || end === null) return '时间未知';
+  return formatRangePrecise(start, end);
+}
+
+function formatRelative(ms, now = Date.now()) {
+  const value = numberOrNull(ms);
+  if (value === null) return '—';
+  const diff = now - value;
+  if (diff < 0) return '刚刚';
+  const seconds = Math.floor(diff / 1000);
+  if (seconds < 5) return '刚刚';
+  if (seconds < 60) return `${seconds} 秒前`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
+}
+
+function formatBytes(value) {
+  const n = numberOrNull(value);
+  if (n === null || n < 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v.toFixed(i >= 3 ? 1 : 0)} ${units[i]}`;
+}
+
 function toLocalInputValue(ms) {
   const d = new Date(ms);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
@@ -67,6 +166,78 @@ function parseLocalInput(value) {
   if (Number.isNaN(d.getTime())) return null;
   return d.getTime();
 }
+
+// ---- A/B range precision ------------------------------------------------
+
+// datetime-local only carries whole seconds (step=1). The millisecond part of
+// A/B lives in #start-ms / #end-ms so a 700ms event never collapses to an
+// empty range. Both 在回放中打开 and /api/play use these helpers.
+function readMsInput(id) {
+  const el = $(id);
+  if (!el) return 0;
+  const raw = String(el.value ?? '').trim();
+  if (!raw) return 0;
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(999, Math.max(0, n));
+}
+
+function readTimeInput(inputId, msId) {
+  const raw = $(inputId).value;
+  if (!raw) return null;
+  const parsed = parseLocalInput(raw);
+  if (parsed === null) return null;
+  const base = Math.floor(parsed / 1000) * 1000;
+  return base + readMsInput(msId);
+}
+
+function validateRange() {
+  const start = readTimeInput('start', 'start-ms');
+  const end = readTimeInput('end', 'end-ms');
+  if (start === null || end === null) {
+    throw new Error('请填写有效的开始和结束时间');
+  }
+  if (end <= start) {
+    throw new Error('结束时间必须晚于开始时间（含毫秒）');
+  }
+  return { start, end };
+}
+
+function splitTimeForInput(ms) {
+  const total = Math.round(Number(ms));
+  if (!Number.isFinite(total)) return null;
+  const base = Math.floor(total / 1000) * 1000;
+  return { value: toLocalInputValue(base), ms: total - base };
+}
+
+function setRangeInputs(startMs, endMs) {
+  const start = splitTimeForInput(startMs);
+  const end = splitTimeForInput(endMs);
+  if (!start || !end) return false;
+  $('start').value = start.value;
+  $('start-ms').value = String(start.ms);
+  $('end').value = end.value;
+  $('end-ms').value = String(end.ms);
+  return true;
+}
+
+function bindRangePrecision() {
+  // Manual datetime edits work on whole seconds; reset the millisecond part so
+  // it cannot silently stick to a previously selected event.
+  $('start').addEventListener('input', () => {
+    $('start-ms').value = '0';
+  });
+  $('end').addEventListener('input', () => {
+    $('end-ms').value = '0';
+  });
+  for (const id of ['start-ms', 'end-ms']) {
+    $(id).addEventListener('change', () => {
+      $(id).value = String(readMsInput(id));
+    });
+  }
+}
+
+// ---- misc UI helpers ----------------------------------------------------
 
 function showToast(message, error = false) {
   const el = $('toast');
@@ -124,23 +295,20 @@ function hidePlaceholder() {
   $('player-placeholder').hidden = true;
 }
 
-function setStatus(ok, text) {
+function setStatus(kind, text) {
   const dot = $('status-dot');
-  dot.classList.toggle('ok', ok);
-  dot.classList.toggle('error', !ok);
+  dot.classList.remove('ok', 'warn', 'error');
+  if (kind) dot.classList.add(kind);
   $('status-text').textContent = text;
 }
 
-function validateRange() {
-  const start = parseLocalInput($('start').value);
-  const end = parseLocalInput($('end').value);
-  if (start === null || end === null) {
-    throw new Error('请填写有效的开始和结束时间');
+function updateLatestEnd(value) {
+  const n = numberOrNull(value);
+  state.latestEndMs = n !== null && n > 0 ? n : null;
+  const label = $('latest-label');
+  if (label) {
+    label.textContent = state.latestEndMs ? `最新片段 ${formatFull(state.latestEndMs)}` : '暂无录像';
   }
-  if (end <= start) {
-    throw new Error('结束时间必须晚于开始时间');
-  }
-  return { start, end };
 }
 
 function eventWindow(event) {
@@ -150,63 +318,494 @@ function eventWindow(event) {
   };
 }
 
+// Backend failure_reason values are machine-prefixed, e.g.
+// "waiting_for_recording: ...", "recording_missing: ...",
+// "processing_failed: clip: ...". Translate the prefix for the Chinese UI but
+// keep the detail text (and any unknown reason) verbatim.
+const FAILURE_REASON_LABELS = {
+  waiting_for_recording: '等待录像覆盖该区间',
+  recording_missing: '录像缺失',
+  recording_missing_timeout: '等待录像超时',
+  processing_failed: '处理失败',
+  no_progress: '处理暂未推进',
+};
+
+function formatFailureReason(reason) {
+  const text = String(reason || '').trim();
+  if (!text) return '';
+  if (text === 'waiting_for_recording') return FAILURE_REASON_LABELS.waiting_for_recording;
+  const match = text.match(/^([a-z][a-z0-9_]*):\s*(.*)$/s);
+  if (!match) return text;
+  const label = FAILURE_REASON_LABELS[match[1]];
+  if (!label) return text;
+  const detail = match[2].trim();
+  if (match[1] === 'processing_failed') {
+    const kindMatch = detail.match(/^(clip|thumbnail):\s*(.*)$/s);
+    if (kindMatch) {
+      const kind = kindMatch[1] === 'clip' ? '事件片段' : '缩略图';
+      return `${label}（${kind}）：${kindMatch[2]}`;
+    }
+  }
+  return detail ? `${label}：${detail}` : label;
+}
+
+// ---- info / transcode ---------------------------------------------------
+
+function applyTranscodeInfo(info) {
+  const height = numberOrNull(info.transcode_height);
+  const spec = height !== null && height > 0 ? `H.264 ${height}p` : 'H.264';
+  $('transcode-label').textContent = `兼容转码播放（${spec}，NAS CPU 压力较大）`;
+  if (!state.transcodeTouched) {
+    $('transcode').checked = info.playback_transcode_default === true;
+  }
+  updateTranscodeState();
+}
+
+function updateTranscodeState() {
+  const enabled = $('transcode').checked === true;
+  const mode = enabled ? '兼容转码' : '原码流复制';
+  const flag = enabled ? 'true' : 'false';
+  const parts = [`当前选择：${mode}（播放请求显式发送 transcode=${flag}）`];
+  if (state.info && typeof state.info.playback_transcode_default === 'boolean') {
+    parts.push(`环境默认：${state.info.playback_transcode_default ? '开启' : '关闭'}`);
+  }
+  $('transcode-state').textContent = parts.join('；');
+}
+
 function loadInfo() {
   return api('/api/info')
     .then((info) => {
-      state.info = info;
-      $('camera-name').textContent = info.camera_name || info.camera_id;
-      if (info.latest_end_ms) {
-        setStatus(true, `录像可用至 ${formatFull(info.latest_end_ms)}`);
-        $('latest-label').textContent = `最新片段 ${formatFull(info.latest_end_ms)}`;
-      } else {
-        setStatus(true, '暂无录像');
-        $('latest-label').textContent = '暂无录像';
-      }
+      state.info = info || {};
+      $('camera-name').textContent = state.info.camera_name || state.info.camera_id || '未命名摄像头';
+      updateLatestEnd(state.info.latest_end_ms);
       if (!state.loadedDefaults) {
-        const end = info.latest_end_ms || Date.now();
+        const end = numberOrNull(state.info.latest_end_ms) || Date.now();
         const start = end - 10 * 60 * 1000;
-        $('start').value = toLocalInputValue(start);
-        $('end').value = toLocalInputValue(end);
+        setRangeInputs(Math.floor(start / 1000) * 1000, Math.floor(end / 1000) * 1000);
         state.loadedDefaults = true;
       }
+      applyTranscodeInfo(state.info);
+      if (!state.health && !state.healthError) {
+        if (state.latestEndMs) setStatus('ok', `录像可用至 ${formatFull(state.latestEndMs)}`);
+        else setStatus('ok', '暂无录像');
+      }
     })
     .catch((err) => {
-      setStatus(false, `连接失败：${err.message}`);
+      if (!state.health) setStatus('error', `连接失败：${err.message}`);
     });
 }
 
-function ensureExportsPolling() {
-  if (state.exportsTimer) return;
-  state.exportsTimer = setInterval(async () => {
-    try {
-      const data = await api('/api/exports?limit=50');
-      renderExports(data.items || []);
-      const active = (data.items || []).some(
-        (item) => item.status === 'queued' || item.status === 'running'
-      );
-      if (!active) {
-        clearInterval(state.exportsTimer);
-        state.exportsTimer = null;
-      }
-    } catch {
-      clearInterval(state.exportsTimer);
-      state.exportsTimer = null;
+// ---- health polling -----------------------------------------------------
+
+function isRichHealth(health) {
+  if (!health || typeof health !== 'object') return false;
+  return [
+    'recorder_online',
+    'recording',
+    'database',
+    'disk_free_bytes',
+    'pending_events',
+    'pending_exports',
+    'worker_healthy',
+    'indexer_healthy',
+    'last_segment_end_ms',
+  ].some((key) => key in health);
+}
+
+function setHealthTile(key, value, sub = '', tone = '', title = '') {
+  const valueEl = $(`health-${key}`);
+  const subEl = $(`health-${key}-sub`);
+  if (valueEl) {
+    valueEl.textContent = value;
+    valueEl.classList.remove('ok', 'warn', 'error');
+    if (tone) valueEl.classList.add(tone);
+    if (title) valueEl.title = title;
+    else valueEl.removeAttribute('title');
+  }
+  if (subEl) {
+    subEl.textContent = sub || '';
+    subEl.hidden = !sub;
+  }
+}
+
+function renderHealthNote(text, warn = false) {
+  const note = $('health-note');
+  if (!note) return;
+  const value = text || '';
+  note.textContent = value;
+  note.hidden = !value;
+  note.classList.toggle('warn', !!warn && !!value);
+}
+
+function buildHealthNotes(health) {
+  const notes = [];
+  if (health.database === false) notes.push('数据库状态异常。');
+  if (health.recorder_online === false) {
+    notes.push('录像器离线：请检查 recorder 容器/进程与 RTSP 连接。');
+  } else if (health.recording === false) {
+    notes.push(`${health.recorder_online === true ? '录像器在线但当前未在录像' : '当前未在录像'}（可能正在重连或写入失败）。`);
+  }
+  if (health.worker_healthy === false) notes.push('媒体 Worker 心跳异常，事件片段与导出可能停滞。');
+  if (health.indexer_healthy === false) notes.push('索引器心跳异常，新录像可能尚未进入索引。');
+  if (health.ok === false && !notes.length) notes.push('服务健康检查返回异常。');
+  const recorderError = health.recorder_error || health.recorder_last_error || health.last_error;
+  if (recorderError) notes.push(`录像器最近错误：${String(recorderError)}`);
+  if (health.indexer_last_error) notes.push(`索引器最近错误：${String(health.indexer_last_error)}`);
+  if (health.retention_last_error) notes.push(`保留清理最近错误：${String(health.retention_last_error)}`);
+  const free = numberOrNull(health.disk_free_bytes);
+  const total = numberOrNull(health.disk_total_bytes);
+  let diskNoteAdded = false;
+  if (free !== null && total !== null && total > 0) {
+    const pct = (free / total) * 100;
+    if (pct <= 5) {
+      notes.push(`磁盘剩余空间严重不足（${pct.toFixed(1)}%）。`);
+      diskNoteAdded = true;
+    } else if (pct <= 10) {
+      notes.push(`磁盘剩余空间偏低（${pct.toFixed(1)}%）。`);
+      diskNoteAdded = true;
     }
-  }, 1500);
+  }
+  if (health.disk_low === true && !diskNoteAdded) {
+    notes.push(free !== null ? `磁盘剩余空间低于配置阈值（剩余 ${formatBytes(free)}）。` : '磁盘剩余空间低于配置阈值。');
+  }
+  return notes;
 }
 
-function loadExports(quiet = false) {
-  return api('/api/exports?limit=50')
-    .then((data) => {
-      const items = data.items || [];
-      renderExports(items);
-      if (items.some((item) => item.status === 'queued' || item.status === 'running')) {
-        ensureExportsPolling();
+function renderRichHealth(health) {
+  const has = (key) => key in health;
+  // Prefer the server clock for relative ages so a skewed browser clock does
+  // not make a healthy recorder look stale.
+  const now = numberOrNull(health.server_time_ms) ?? Date.now();
+
+  if (has('recorder_online')) {
+    const online = boolOrNull(health.recorder_online);
+    if (online !== null) {
+      setHealthTile(
+        'recorder',
+        online ? '在线' : '离线',
+        health.camera_id ? String(health.camera_id) : '',
+        online ? 'ok' : 'error'
+      );
+    } else {
+      setHealthTile('recorder', '—');
+    }
+  } else {
+    setHealthTile('recorder', '—');
+  }
+
+  if (has('recording')) {
+    const recording = boolOrNull(health.recording);
+    if (recording !== null) {
+      const bytes = numberOrNull(health.current_segment_bytes);
+      const sub = bytes !== null && bytes > 0 ? `当前片段 ${formatBytes(bytes)}` : '';
+      setHealthTile('recording', recording ? '正在录像' : '未在录像', sub, recording ? 'ok' : 'warn');
+    } else {
+      setHealthTile('recording', '—');
+    }
+  } else {
+    setHealthTile('recording', '—');
+  }
+
+  if (has('last_write_at_ms')) {
+    const lastWrite = numberOrNull(health.last_write_at_ms);
+    if (lastWrite !== null && lastWrite > 0) {
+      const age = now - lastWrite;
+      let tone = '';
+      if (health.recording !== false) {
+        if (age <= 30000) tone = 'ok';
+        else if (age <= 180000) tone = 'warn';
+        else tone = 'error';
       }
-    })
-    .catch((err) => {
-      if (!quiet) showToast(`读取导出任务失败：${err.message}`, true);
-    });
+      setHealthTile('last-write', formatRelative(lastWrite, now), formatFull(lastWrite), tone, formatFullMs(lastWrite));
+    } else {
+      setHealthTile(
+        'last-write',
+        '暂无写入',
+        health.recording === true ? '等待首个分片写入' : '',
+        health.recording === true ? 'warn' : ''
+      );
+    }
+  } else {
+    setHealthTile('last-write', '—');
+  }
+
+  let latest = state.latestEndMs;
+  if (has('last_segment_end_ms')) {
+    const n = numberOrNull(health.last_segment_end_ms);
+    latest = n !== null && n > 0 ? n : null;
+  }
+  setHealthTile(
+    'latest',
+    latest ? formatFull(latest) : '暂无录像',
+    latest ? '最新片段终点' : '',
+    latest ? 'ok' : '',
+    latest ? formatFullMs(latest) : ''
+  );
+
+  const free = numberOrNull(health.disk_free_bytes);
+  const total = numberOrNull(health.disk_total_bytes);
+  if (free !== null && free >= 0) {
+    const pct = total !== null && total > 0 ? (free / total) * 100 : null;
+    let tone = '';
+    if (pct !== null) {
+      if (pct <= 5) tone = 'error';
+      else if (pct <= 10 || health.disk_low === true) tone = 'warn';
+      else tone = 'ok';
+    } else if (health.disk_low === true) {
+      tone = 'warn';
+    }
+    const sub = total !== null && total > 0
+      ? `共 ${formatBytes(total)}${pct !== null ? ` · 剩余 ${pct.toFixed(1)}%` : ''}`
+      : '';
+    setHealthTile('disk', `剩余 ${formatBytes(free)}`, sub, tone);
+  } else {
+    setHealthTile('disk', '—');
+  }
+
+  const pendingEvents = numberOrNull(health.pending_events);
+  const pendingExports = numberOrNull(health.pending_exports);
+  if (pendingEvents !== null || pendingExports !== null) {
+    const media = pendingEvents !== null ? pendingEvents : 0;
+    const exports = pendingExports !== null ? pendingExports : 0;
+    const any = media + exports > 0;
+    const text = `事件 ${pendingEvents !== null ? pendingEvents : '—'} · 导出 ${pendingExports !== null ? pendingExports : '—'}`;
+    setHealthTile('pending', text, any ? '媒体任务处理中' : '无待处理任务', any ? 'warn' : 'ok');
+  } else {
+    setHealthTile('pending', '—');
+  }
+
+  if (has('worker_healthy')) {
+    const healthy = boolOrNull(health.worker_healthy);
+    if (healthy !== null) {
+      const heartbeat = numberOrNull(health.worker_last_heartbeat_ms);
+      const sub = heartbeat !== null && heartbeat > 0 ? `最近心跳 ${formatRelative(heartbeat, now)}` : '';
+      setHealthTile(
+        'worker',
+        healthy ? '正常' : '异常',
+        sub,
+        healthy ? 'ok' : 'error',
+        heartbeat !== null && heartbeat > 0 ? formatFullMs(heartbeat) : ''
+      );
+    } else {
+      setHealthTile('worker', '—');
+    }
+  } else {
+    setHealthTile('worker', '—');
+  }
+
+  if (has('indexer_healthy')) {
+    const healthy = boolOrNull(health.indexer_healthy);
+    if (healthy !== null) {
+      const scan = numberOrNull(health.indexer_last_scan_ms);
+      let sub = '';
+      if (scan !== null && scan > 0) sub = `最近扫描 ${formatRelative(scan, now)}`;
+      else if (healthy) sub = '尚未扫描';
+      setHealthTile(
+        'indexer',
+        healthy ? '正常' : '异常',
+        sub,
+        healthy ? 'ok' : 'error',
+        scan !== null && scan > 0 ? formatFullMs(scan) : ''
+      );
+    } else {
+      setHealthTile('indexer', '—');
+    }
+  } else {
+    setHealthTile('indexer', '—');
+  }
+
+  const notes = buildHealthNotes(health);
+  renderHealthNote(notes.join(' '), notes.length > 0);
+}
+
+function legacyLatest(status) {
+  const n = status ? numberOrNull(status.latest_end_ms) : null;
+  if (n !== null && n > 0) return n;
+  return state.latestEndMs;
+}
+
+function renderLegacyHealth(health, status) {
+  const latest = legacyLatest(status);
+  const now = status ? (numberOrNull(status.server_time_ms) ?? Date.now()) : Date.now();
+  setHealthTile('recorder', '—', '旧版 /api/health');
+  setHealthTile('recording', '—');
+  setHealthTile('last-write', '—');
+  setHealthTile('latest', latest ? formatFull(latest) : '暂无录像', latest ? '来自 /api/status' : '', latest ? 'ok' : '');
+  setHealthTile('disk', '—');
+  setHealthTile('pending', '—');
+  setHealthTile('worker', '—');
+  const scan = status ? numberOrNull(status.indexer_last_scan_ms) : null;
+  if (scan !== null && scan > 0) {
+    setHealthTile('indexer', '—', `最近扫描 ${formatRelative(scan, now)}`, '', formatFullMs(scan));
+  } else {
+    setHealthTile('indexer', '—');
+  }
+  renderHealthNote('当前后端仅返回基础健康信息；录像器在线/录像/磁盘/队列等详细状态将在后端升级后显示。', false);
+}
+
+function applyLegacyHeader(status) {
+  const latest = legacyLatest(status);
+  updateLatestEnd(latest);
+  if (latest) {
+    setStatus('ok', `录像可用至 ${formatFull(latest)}`);
+  } else if (!status) {
+    setStatus('warn', '已连接，但无法读取录像状态');
+  } else {
+    setStatus('ok', '暂无录像');
+  }
+}
+
+function applyHealthHeader(health) {
+  const has = (key) => key in health;
+  let latest = state.latestEndMs;
+  if (has('last_segment_end_ms')) {
+    const n = numberOrNull(health.last_segment_end_ms);
+    latest = n !== null && n > 0 ? n : null;
+  }
+  updateLatestEnd(latest);
+  const suffix = latest ? ` · 可用至 ${formatFull(latest)}` : '';
+  const online = has('recorder_online') ? boolOrNull(health.recorder_online) : null;
+
+  if (has('database') && health.database === false) {
+    setStatus('error', '数据库状态异常');
+    return;
+  }
+  if (online === false) {
+    setStatus('error', `录像器离线${suffix}`);
+    return;
+  }
+  if (health.worker_healthy === false || health.indexer_healthy === false) {
+    const parts = [];
+    if (health.worker_healthy === false) parts.push('媒体 Worker 异常');
+    if (health.indexer_healthy === false) parts.push('索引器异常');
+    setStatus('warn', `${parts.join(' · ')}${suffix}`);
+    return;
+  }
+  // Backend defines health.ok as database + worker + indexer health; recorder
+  // state is reported separately, so check the specific causes above first.
+  if (health.ok === false) {
+    setStatus('error', `服务健康检查异常${suffix}`);
+    return;
+  }
+  if (has('recording') && health.recording === false) {
+    setStatus('warn', `${online === true ? '录像器在线但未在录像' : '未在录像'}${suffix}`);
+    return;
+  }
+  if (has('recording') && health.recording === true) {
+    setStatus('ok', `录像中${suffix}`);
+    return;
+  }
+  if (latest) setStatus('ok', `录像可用至 ${formatFull(latest)}`);
+  else setStatus('ok', '暂无录像');
+}
+
+function renderHealthError(err, at) {
+  $('health-card').classList.add('stale');
+  $('health-updated').textContent = `检查失败 · ${formatClock(at)}`;
+  $('health-updated').title = `健康检查失败：${formatFullMs(at)}`;
+  renderHealthNote(`无法读取 /api/health：${err.message}。页面将自动重试。`, true);
+  setStatus('error', `健康检查失败：${err.message}`);
+}
+
+async function loadHealth() {
+  const requestId = ++state.healthRequestId;
+  try {
+    const health = await api('/api/health');
+    if (requestId !== state.healthRequestId) return;
+    state.health = health && typeof health === 'object' ? health : {};
+    state.healthError = null;
+    $('health-card').classList.remove('stale');
+
+    if (isRichHealth(state.health)) {
+      const at = Date.now();
+      state.healthAt = at;
+      renderRichHealth(state.health);
+      applyHealthHeader(state.health);
+      $('health-updated').textContent = `更新于 ${formatClock(at)}`;
+      $('health-updated').title = `最近一次健康检查：${formatFullMs(at)}`;
+    } else {
+      let status = null;
+      try {
+        status = await api('/api/status');
+      } catch {
+        status = null;
+      }
+      if (requestId !== state.healthRequestId) return;
+      const at = Date.now();
+      state.healthAt = at;
+      renderLegacyHealth(state.health, status);
+      applyLegacyHeader(status);
+      $('health-updated').textContent = `更新于 ${formatClock(at)}（旧版接口）`;
+      $('health-updated').title = `最近一次健康检查：${formatFullMs(at)}`;
+    }
+  } catch (err) {
+    if (requestId !== state.healthRequestId) return;
+    state.healthError = err.message;
+    const at = Date.now();
+    state.healthAt = at;
+    renderHealthError(err, at);
+  }
+}
+
+function startHealthPolling() {
+  if (state.healthTimer) return;
+  state.healthTimer = setInterval(() => {
+    if (document.hidden) return;
+    loadHealth();
+  }, HEALTH_POLL_MS);
+}
+
+// ---- pagination helpers -------------------------------------------------
+
+function clampOffset(offset, limit, total, count) {
+  if (offset <= 0) return 0;
+  if (total !== null) {
+    if (total <= 0) return 0;
+    if (offset >= total) return Math.floor((total - 1) / limit) * limit;
+    return offset;
+  }
+  if (count === 0) return Math.max(0, offset - limit);
+  return offset;
+}
+
+function updatePager(prefix, options) {
+  const pager = $(`${prefix}-pager`);
+  if (!pager) return;
+  const prev = $(`${prefix}-prev`);
+  const next = $(`${prefix}-next`);
+  const info = $(`${prefix}-page-info`);
+  if (!options.supported) {
+    pager.hidden = true;
+    return;
+  }
+  const totalKnown = typeof options.total === 'number' && Number.isFinite(options.total);
+  const page = Math.floor(options.offset / options.limit) + 1;
+  const pages = totalKnown ? Math.max(1, Math.ceil(options.total / options.limit)) : null;
+  const show = totalKnown ? pages > 1 : options.count >= options.limit || options.offset > 0;
+  pager.hidden = !show;
+  if (!show) return;
+  if (prev) prev.disabled = options.offset <= 0;
+  if (next) {
+    const hasNext = totalKnown ? options.offset + options.limit < options.total : options.count >= options.limit;
+    next.disabled = !hasNext;
+  }
+  if (info) info.textContent = pages ? `第 ${page} / ${pages} 页` : `第 ${page} 页`;
+}
+
+function changePage(kind, delta) {
+  const limit = kind === 'events' ? EVENTS_PAGE_SIZE : EXPORTS_PAGE_SIZE;
+  const key = kind === 'events' ? 'eventsOffset' : 'exportsOffset';
+  const target = Math.max(0, state[key] + delta * limit);
+  if (target === state[key]) return;
+  state[key] = target;
+  if (kind === 'events') loadEvents();
+  else loadExports();
+}
+
+// ---- exports ------------------------------------------------------------
+
+function isActiveExport(job) {
+  return job && (job.status === 'queued' || job.status === 'running');
 }
 
 function statusLabel(status) {
@@ -218,6 +817,45 @@ function statusLabel(status) {
       failed: '失败',
     }[status] || status
   );
+}
+
+function stopExportsPolling() {
+  if (state.exportsTimer) {
+    clearInterval(state.exportsTimer);
+    state.exportsTimer = null;
+  }
+}
+
+function ensureExportsPolling() {
+  if (state.exportsTimer) return;
+  state.exportsTimer = setInterval(async () => {
+    if (document.hidden) return;
+    const result = await fetchExports(true);
+    if (result === null) {
+      stopExportsPolling();
+      return;
+    }
+    if (!result) return;
+    if (!result.hasActive) stopExportsPolling();
+  }, EXPORTS_POLL_MS);
+}
+
+function updateExportsMeta(count) {
+  const offset = state.exportsOffset;
+  const total = state.exportsTotal;
+  const totalKnown = typeof total === 'number';
+  $('exports-count').textContent = totalKnown
+    ? `共 ${total} 条`
+    : offset > 0 || count > 0
+      ? `已显示 ${offset + 1}–${offset + count} 条`
+      : '';
+  updatePager('exports', {
+    offset,
+    limit: EXPORTS_PAGE_SIZE,
+    count,
+    total,
+    supported: state.exportsPaginationSupported,
+  });
 }
 
 function renderExports(items) {
@@ -240,12 +878,21 @@ function renderExports(items) {
     const left = document.createElement('div');
     const title = document.createElement('div');
     title.className = 'job-title';
-    title.textContent = formatRangeLong(job.start_ms, job.end_ms);
+    title.textContent = formatSafeRange(job.start_ms, job.end_ms);
     const sub = document.createElement('div');
     sub.className = 'job-sub';
     sub.textContent = `${job.exact ? '精确重编码' : '快速复制'}${job.exact && job.height ? ` · ${job.height}p` : ''}`;
     left.appendChild(title);
     left.appendChild(sub);
+
+    const actualStart = numberOrNull(job.actual_start_ms);
+    const actualEnd = numberOrNull(job.actual_end_ms);
+    if (actualStart !== null && actualEnd !== null && actualStart > 0 && actualEnd > actualStart) {
+      const actual = document.createElement('div');
+      actual.className = 'job-sub job-actual';
+      actual.textContent = `实际写入 ${formatRangePrecise(actualStart, actualEnd)}`;
+      left.appendChild(actual);
+    }
     head.appendChild(left);
 
     const status = document.createElement('span');
@@ -258,8 +905,8 @@ function renderExports(items) {
 
     const statusText = document.createElement('div');
     statusText.className = `job-status${job.status === 'failed' ? ' error' : ''}`;
-    if (job.status === 'failed' && job.error) {
-      statusText.textContent = job.error;
+    if (job.status === 'failed') {
+      statusText.textContent = job.error || '处理失败';
     } else if (job.status === 'running') {
       statusText.textContent = `${Math.round((job.progress || 0) * 100)}%`;
     } else if (job.status === 'queued') {
@@ -285,6 +932,55 @@ function renderExports(items) {
   }
 }
 
+async function fetchExports(quiet = false) {
+  const legacyMode = state.exportsLegacyMode === true;
+  const offset = legacyMode ? 0 : state.exportsOffset;
+  const limit = legacyMode ? EXPORTS_LEGACY_LIMIT : EXPORTS_PAGE_SIZE;
+  const requestId = ++state.exportsRequestId;
+  let data;
+  try {
+    data = await api(`/api/exports?limit=${limit}&offset=${offset}`);
+  } catch (err) {
+    if (requestId === state.exportsRequestId && !quiet) {
+      showToast(`读取导出任务失败：${err.message}`, true);
+    }
+    return null;
+  }
+  if (requestId !== state.exportsRequestId) return undefined;
+
+  const payload = data && typeof data === 'object' ? data : {};
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const totalKnown = typeof payload.total === 'number' && Number.isFinite(payload.total);
+  const total = totalKnown ? payload.total : items.length < limit ? offset + items.length : null;
+  // Old /api/exports ignores offset and returns neither total nor offset.
+  const supported = totalKnown || typeof payload.offset === 'number';
+
+  if (!supported && !legacyMode) {
+    // Rollout compatibility: keep the previous 50-item export view instead of
+    // silently truncating to the new 20-item page size.
+    state.exportsLegacyMode = true;
+    state.exportsOffset = 0;
+    return fetchExports(quiet);
+  }
+
+  const target = clampOffset(offset, limit, total, items.length);
+  if (target !== offset) {
+    state.exportsOffset = target;
+    return fetchExports(quiet);
+  }
+
+  state.exportsTotal = total;
+  state.exportsPaginationSupported = supported;
+  renderExports(items);
+  updateExportsMeta(items.length);
+  return { items, hasActive: items.some(isActiveExport), total };
+}
+
+async function loadExports(quiet = false) {
+  const result = await fetchExports(quiet);
+  if (result && result.hasActive) ensureExportsPolling();
+}
+
 async function createExport(exact) {
   let range;
   try {
@@ -308,6 +1004,7 @@ async function createExport(exact) {
       }),
     });
     showToast('导出任务已创建');
+    state.exportsOffset = 0;
     await loadExports();
     ensureExportsPolling();
   } catch (err) {
@@ -316,6 +1013,8 @@ async function createExport(exact) {
     button.disabled = false;
   }
 }
+
+// ---- playback -----------------------------------------------------------
 
 function stopPlayback(showDefaultPlaceholder = true) {
   if (state.hls) {
@@ -404,7 +1103,7 @@ async function playRange() {
     return;
   }
 
-  const transcode = $('transcode').checked;
+  const transcode = $('transcode').checked === true;
   const button = $('play-btn');
   button.disabled = true;
   button.textContent = '准备播放…';
@@ -419,6 +1118,7 @@ async function playRange() {
         camera_id: state.info ? state.info.camera_id : undefined,
         start: new Date(range.start).toISOString(),
         end: new Date(range.end).toISOString(),
+        // Always explicit: false must be able to override PLAYBACK_TRANSCODE.
         transcode,
       }),
     });
@@ -472,8 +1172,9 @@ async function playRange() {
       throw new Error('当前浏览器不支持 HLS 播放');
     }
 
+    const mediaStart = numberOrNull(response.media_start_ms);
     $('player-info').textContent =
-      `请求 ${formatRangeLong(range.start, range.end)} · 媒体起点 ${formatFull(response.media_start_ms)} · ${response.transcode ? 'H.264 转码' : '原码流复制'}`;
+      `请求 ${formatRangePrecise(range.start, range.end)} · 媒体起点 ${mediaStart !== null ? formatFullMs(mediaStart) : '未知'} · ${response.transcode ? 'H.264 转码' : '原码流复制'}`;
   } catch (err) {
     setPlaceholder('无法播放该区间', err.message);
     showToast(`播放失败：${err.message}`, true);
@@ -483,16 +1184,58 @@ async function playRange() {
   }
 }
 
+// ---- events -------------------------------------------------------------
+
 async function loadEvents(quiet = false) {
   const q = $('event-search').value.trim();
+  const offset = state.eventsOffset;
+  const limit = EVENTS_PAGE_SIZE;
+  const requestId = ++state.eventsRequestId;
+  let data;
   try {
-    const data = await api(`/api/events?limit=200&q=${encodeURIComponent(q)}`);
-    const items = data.items || [];
-    renderEvents(items);
-    $('events-count').textContent = `共 ${items.length} 条`;
+    data = await api(`/api/events?limit=${limit}&offset=${offset}&q=${encodeURIComponent(q)}`);
   } catch (err) {
-    if (!quiet) showToast(`读取事件失败：${err.message}`, true);
+    if (requestId === state.eventsRequestId && !quiet) {
+      showToast(`读取事件失败：${err.message}`, true);
+    }
+    return;
   }
+  if (requestId !== state.eventsRequestId) return;
+
+  const payload = data && typeof data === 'object' ? data : {};
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const totalKnown = typeof payload.total === 'number' && Number.isFinite(payload.total);
+  const total = totalKnown ? payload.total : items.length < limit ? offset + items.length : null;
+  const supported = totalKnown || typeof payload.offset === 'number';
+
+  const target = clampOffset(offset, limit, total, items.length);
+  if (target !== offset) {
+    state.eventsOffset = target;
+    return loadEvents(quiet);
+  }
+
+  state.eventsTotal = total;
+  state.eventsPaginationSupported = supported;
+  renderEvents(items);
+  updateEventsMeta(items.length);
+}
+
+function updateEventsMeta(count) {
+  const offset = state.eventsOffset;
+  const total = state.eventsTotal;
+  const totalKnown = typeof total === 'number';
+  $('events-count').textContent = totalKnown
+    ? `共 ${total} 条`
+    : offset > 0 || count > 0
+      ? `已显示 ${offset + 1}–${offset + count} 条`
+      : '';
+  updatePager('events', {
+    offset,
+    limit: EVENTS_PAGE_SIZE,
+    count,
+    total,
+    supported: state.eventsPaginationSupported,
+  });
 }
 
 function renderEvents(items) {
@@ -500,14 +1243,21 @@ function renderEvents(items) {
   const empty = $('events-empty');
   grid.innerHTML = '';
   if (!items.length) {
+    const q = $('event-search').value.trim();
+    $('events-empty-title').textContent = q ? '没有匹配的事件。' : '暂无事件。';
+    $('events-empty-detail').textContent = q
+      ? '换个关键词，或清空搜索查看全部事件。'
+      : '外部检测设备调用 POST /api/events 后，事件会出现在这里。';
     empty.hidden = false;
     return;
   }
   empty.hidden = true;
 
+  const fragment = document.createDocumentFragment();
   for (const event of items) {
-    grid.appendChild(buildEventCard(event));
+    fragment.appendChild(buildEventCard(event));
   }
+  grid.appendChild(fragment);
 }
 
 function buildEventCard(event) {
@@ -537,6 +1287,7 @@ function buildEventCard(event) {
   const time = document.createElement('div');
   time.className = 'event-time';
   time.textContent = formatRangeShort(range.start, range.end);
+  time.title = formatSafeRange(range.start, range.end);
   media.appendChild(time);
 
   if (event.has_clip && event.clip_url) {
@@ -571,36 +1322,53 @@ function buildEventCard(event) {
     meta.appendChild(pill('片段失败', 'warn'));
   } else if (event.clip_status === 'disabled') {
     meta.appendChild(pill('不生成片段'));
-  } else if (event.has_clip) {
-    meta.appendChild(pill('片段可用', 'ok'));
+  } else if (event.clip_status === 'ready') {
+    if (event.has_clip) meta.appendChild(pill('片段可用', 'ok'));
+    else meta.appendChild(pill('片段文件缺失', 'warn'));
   }
 
   if (event.thumbnail_status === 'pending') {
     meta.appendChild(pill('缩略图待生成'));
+  } else if (event.thumbnail_status === 'failed') {
+    meta.appendChild(pill('缩略图失败', 'warn'));
   }
   if (!event.caption) {
     meta.appendChild(pill('等待转述'));
   }
   body.appendChild(meta);
 
+  const failure = event.failure_reason || event.clip_error;
+  if (failure && event.clip_status !== 'ready' && event.clip_status !== 'disabled') {
+    const failureText = formatFailureReason(failure);
+    if (failureText) {
+      const error = document.createElement('p');
+      error.className = `event-error${event.clip_status === 'pending' ? ' retry' : ''}`;
+      error.textContent = failureText;
+      error.title = failureText;
+      body.appendChild(error);
+    }
+  }
+
   const actions = document.createElement('div');
   actions.className = 'event-actions';
 
   if (event.has_clip && event.clip_url) {
     const play = document.createElement('button');
+    play.type = 'button';
     play.textContent = '播放片段';
     play.addEventListener('click', () => openEventDialog(event));
     actions.appendChild(play);
   }
 
   const jump = document.createElement('button');
+  jump.type = 'button';
   jump.textContent = '在回放中打开';
+  jump.title = '保留事件起止时间的毫秒精度';
   jump.addEventListener('click', () => {
-    $('start').value = toLocalInputValue(range.start);
-    $('end').value = toLocalInputValue(range.end);
+    setRangeInputs(range.start, range.end);
     switchTab('playback');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    showToast('已填入事件时间，点击“播放区间”开始播放');
+    showToast('已填入事件时间（保留毫秒），点击“播放区间”开始播放');
   });
   actions.appendChild(jump);
 
@@ -632,13 +1400,15 @@ function openEventDialog(event) {
   const dialog = $('event-dialog');
   const video = $('event-video');
   $('event-modal-title').textContent = '事件片段';
-  $('event-modal-time').textContent = formatRangeLong(range.start, range.end);
+  $('event-modal-time').textContent = formatRangePrecise(range.start, range.end);
   $('event-modal-caption').textContent = event.caption || '';
   video.src = `${event.clip_url}?v=${event.updated_at_ms || ''}`;
   video.load();
   dialog.showModal();
   video.play().catch(() => {});
 }
+
+// ---- tabs / init --------------------------------------------------------
 
 function switchTab(name) {
   state.activeTab = name;
@@ -651,6 +1421,12 @@ function switchTab(name) {
   if (name === 'events') {
     loadEvents();
   }
+}
+
+function resetSearchAndReload() {
+  clearTimeout(state.searchTimer);
+  state.eventsOffset = 0;
+  loadEvents();
 }
 
 function init() {
@@ -666,17 +1442,33 @@ function init() {
   $('export-exact').addEventListener('click', () => createExport(true));
   $('refresh-exports').addEventListener('click', () => loadExports());
   $('refresh-events').addEventListener('click', () => loadEvents());
-  $('event-search-btn').addEventListener('click', () => loadEvents());
+  $('refresh-health').addEventListener('click', () => loadHealth());
+  $('event-search-btn').addEventListener('click', () => resetSearchAndReload());
   $('event-search').addEventListener('input', () => {
     clearTimeout(state.searchTimer);
+    state.eventsOffset = 0;
+    // Invalidate responses for the previous query as soon as typing starts.
+    state.eventsRequestId += 1;
     state.searchTimer = setTimeout(() => loadEvents(true), 320);
   });
   $('event-search').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      loadEvents();
+      resetSearchAndReload();
     }
   });
+
+  bindRangePrecision();
+  $('transcode').addEventListener('change', () => {
+    state.transcodeTouched = true;
+    updateTranscodeState();
+  });
+  updateTranscodeState();
+
+  $('events-prev').addEventListener('click', () => changePage('events', -1));
+  $('events-next').addEventListener('click', () => changePage('events', 1));
+  $('exports-prev').addEventListener('click', () => changePage('exports', -1));
+  $('exports-next').addEventListener('click', () => changePage('exports', 1));
 
   const dialog = $('event-dialog');
   const modalVideo = $('event-video');
@@ -699,12 +1491,20 @@ function init() {
     }
   });
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    loadHealth();
+    if (state.activeTab === 'events') loadEvents(true);
+  });
+
   loadInfo();
+  loadHealth();
+  startHealthPolling();
   loadExports(true);
   loadEvents(true);
   state.eventsTimer = setInterval(() => {
-    if (state.activeTab === 'events') loadEvents(true);
-  }, 15000);
+    if (state.activeTab === 'events' && !document.hidden) loadEvents(true);
+  }, EVENTS_REFRESH_MS);
 }
 
 document.addEventListener('DOMContentLoaded', init);

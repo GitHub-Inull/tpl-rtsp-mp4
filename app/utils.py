@@ -145,9 +145,70 @@ def ffconcat_quote(path: Path | str) -> str:
     return f"'{text}'"
 
 
-def ffconcat_text(paths: list[Path | str]) -> str:
+def _concat_entry(path: Path | str | Any, duration_ms: int | float | None = None) -> tuple[str, int | None]:
+    """Normalise one concat entry into (path, duration_ms).
+
+    Accepted forms:
+      * ``Path``/``str`` (legacy, no duration);
+      * ``(path, duration_ms)`` tuple/list;
+      * mapping with ``path`` (or ``file``) and ``duration_ms`` or ``duration``
+        (seconds).
+    """
+    if duration_ms is None and not isinstance(path, (str, Path)):
+        if isinstance(path, (tuple, list)):
+            if len(path) != 2:
+                raise ValueError("concat tuple entries must be (path, duration_ms)")
+            path, duration_ms = path
+        elif isinstance(path, dict):
+            data = dict(path)
+            if "path" not in data and "file" not in data:
+                raise ValueError("concat mapping entries need a 'path' or 'file' key")
+            path = data.get("path", data.get("file"))
+            if "duration_ms" in data:
+                duration_ms = data["duration_ms"]
+            elif "duration" in data:
+                # Seconds, matching the ffconcat "duration" directive.
+                try:
+                    duration_ms = float(data["duration"]) * 1000.0
+                except (TypeError, ValueError):
+                    duration_ms = None
+        else:
+            raise TypeError(f"unsupported concat entry: {type(path)!r}")
+
+    text = str(path)
+    if duration_ms is None:
+        return text, None
+    try:
+        value = int(round(float(duration_ms)))
+    except (TypeError, ValueError):
+        return text, None
+    if value <= 0:
+        return text, None
+    return text, value
+
+
+def ffconcat_text(entries: "list[Path | str | Any] | tuple[Any, ...]") -> str:
+    """Build an ffconcat script.
+
+    Every entry carries a real ``duration`` directive whenever its duration is
+    known.  FFmpeg's concat demuxer needs those durations to map the virtual
+    timeline correctly, otherwise input seeking (``-ss``) for stream-copy
+    playback/export lands on the wrong segment (audit P0-01).
+
+    Example output::
+
+        ffconcat version 1.0
+        file '/data/recordings/camera1/001.mp4'
+        duration 300.120
+        file '/data/recordings/camera1/002.mp4'
+        duration 300.040
+    """
     lines = ["ffconcat version 1.0"]
-    lines.extend(f"file {ffconcat_quote(path)}" for path in paths)
+    for entry in entries:
+        path, duration_ms = _concat_entry(entry)
+        lines.append(f"file {ffconcat_quote(path)}")
+        if duration_ms is not None:
+            lines.append(f"duration {duration_ms / 1000.0:.3f}")
     return "\n".join(lines) + "\n"
 
 

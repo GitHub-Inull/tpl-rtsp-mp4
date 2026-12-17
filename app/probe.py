@@ -39,6 +39,13 @@ def _parse_fps(value: Any) -> float | None:
         return None
 
 
+def _ms(value: Any) -> int | None:
+    try:
+        return int(round(float(value) * 1000))
+    except (TypeError, ValueError):
+        return None
+
+
 def probe_media(settings: Settings, path: Path) -> dict[str, Any]:
     cmd = [
         settings.ffprobe_bin,
@@ -51,7 +58,7 @@ def probe_media(settings: Settings, path: Path) -> dict[str, Any]:
         (
             "format=duration,size,start_time,bit_rate:"
             "stream=index,codec_type,codec_name,profile,width,height,pix_fmt,"
-            "r_frame_rate,avg_frame_rate,duration,sample_rate,channels"
+            "r_frame_rate,avg_frame_rate,start_time,duration,sample_rate,channels"
         ),
         str(path),
     ]
@@ -91,9 +98,17 @@ def probe_media(settings: Settings, path: Path) -> dict[str, Any]:
         "height": video.get("height"),
         "fps": _parse_fps(video.get("r_frame_rate") or video.get("avg_frame_rate")),
         "pix_fmt": video.get("pix_fmt"),
+        # Per-stream timing is used to verify that a generated clip really
+        # reaches the expected end (audit P0-05).  Stream start_time can be
+        # non-zero (for example an edit list that delays video by one frame),
+        # so the content end is max(start + duration) over the streams.
+        "video_start_time_ms": _ms(video.get("start_time")) or 0,
+        "video_duration_ms": _ms(video.get("duration")),
         "audio_codec": audio.get("codec_name") if audio else None,
         "audio_sample_rate": int(audio["sample_rate"]) if audio and audio.get("sample_rate") else None,
         "audio_channels": int(audio["channels"]) if audio and audio.get("channels") else None,
+        "audio_start_time_ms": _ms(audio.get("start_time")) if audio else None,
+        "audio_duration_ms": _ms(audio.get("duration")) if audio else None,
     }
 
 
