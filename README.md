@@ -63,8 +63,12 @@
 cp .env.example .env
 # 编辑 .env：填写 RTSP_URL（recorder 主码流）、LIVE_RTSP_URL（web 实时预览，建议子码流）、
 # DATA_HOST_PATH、API_TOKEN 等；保留策略默认是推荐值，不想自动清理请显式设为 0（见“升级注意”）。
-docker compose up -d --build
+# 镜像由 GitHub Actions 构建并推送到 GHCR；包为私有的话先执行：docker login ghcr.io
+docker compose pull
+docker compose up -d
 ```
+
+> 镜像由仓库的 [GitHub Actions](.github/workflows/publish-image.yml) 在每次 push 到 `main` 时构建，默认地址为 `ghcr.io/github-inull/tpl-rtsp-mp4:latest`，同时保留每个 commit 的 SHA 标签。首次合并后请等 Actions 完成再 pull；如果 GHCR 包被设为私有，需要先 `docker login ghcr.io`。本机源码构建可用 `docker compose up -d --build`。
 
 打开：
 
@@ -91,24 +95,72 @@ docker compose down
 如果只能运行一个容器（例如某些 TrueNAS Custom App 不能定义两个服务），用：
 
 ```bash
-docker compose -f docker-compose.all.yml up -d --build
+docker compose -f docker-compose.all.yml pull
+docker compose -f docker-compose.all.yml up -d
 ```
+
+也可以本地构建：`docker compose -f docker-compose.all.yml up -d --build`。
 
 单容器模式由同一个进程启动录像子进程和 Web 服务，耦合度更高；**正常情况下更推荐双容器的 `docker-compose.yml`**。单容器模式会监督录像子进程，异常退出时重启，超过限制则让容器退出交给 Docker 重启（见“健康监控”）。
 
 ## Docker 镜像与角色
 
-构建镜像：
+### GHCR 镜像（GitHub Actions 构建）
 
-```bash
-docker build --platform linux/amd64 -t tpl-rtsp-mp4:latest .
+仓库在每次 push 到 `main` 后构建并发布镜像：
+
+```text
+ghcr.io/github-inull/tpl-rtsp-mp4:latest
+ghcr.io/github-inull/tpl-rtsp-mp4:<full git commit sha>
 ```
 
-或直接运行：
+- 构建平台固定 `linux/amd64`，适合 x86_64 TrueNAS / Docker；
+- 工作流见 [.github/workflows/publish-image.yml](.github/workflows/publish-image.yml)；
+- 两个 Compose 服务的镜像由 `IMAGE_REPO` 和 `IMAGE_TAG` 控制，默认分别指向 GHCR 和 `latest`；
+- NAS 上无需构建源码：`docker compose pull && docker compose up -d` 即可；
+- 如果 GHCR package 是私有的，请在 NAS 上 `docker login ghcr.io`（用有 `read:packages` 权限的 token）；公开 package 不需要登录；
+- 回滚时把 `.env` 中的 `IMAGE_TAG` 设为某个旧 commit 的完整 SHA，再 `docker compose up -d`。
+
+### 自动更新到最新 main
+
+推荐用 **GitHub Actions 构建 → NAS 定时拉取**，不要在 J3455 上构建镜像：
+
+1. 合并/推送修复到 `main`，Actions 自动构建并推送 `:latest`；
+2. NAS 上的定时任务执行 [scripts/auto-update.sh](scripts/auto-update.sh)。
+
+```cron
+# 每天 04:00（Asia/Shanghai）拉取并重建；按你的时区/维护窗口调整
+0 4 * * * cd /mnt/pool/apps/tpl-rtsp-mp4 && /bin/sh scripts/auto-update.sh
+```
+
+TrueNAS 可在 **System Settings → Cron Jobs** 里创建等价任务，命令填：
+
+```text
+cd /mnt/pool/apps/tpl-rtsp-mp4 && /bin/sh scripts/auto-update.sh
+```
+
+脚本执行 `docker compose pull`、`docker compose up -d`，并清理 dangling 镜像。它更新的是 GHCR 镜像，不依赖 NAS 上的 Git 工作树。Gitea/非 GitHub 场景可等价配置自己的 CI。
+
+注意：
+
+- 每次 `docker compose up -d` 重建容器都会让 recorder 重启；优雅停止会尽量写完当前分片，但仍有短暂录像空档。建议凌晨执行，不要每 5 分钟更新；
+- 推荐双容器模式；`web` 与 `recorder` 共用镜像，镜像更新会重建两个服务；
+- 更新前建议备份 `/data`（至少 `app.db`）；应用会自动执行 SQLite 迁移，数据卷不会被镜像更新删除；
+- 不要用 Watchtower 代替 CI：Watchtower 只会拉 registry 镜像，不会从 Git 构建；如果镜像没有先由 Actions 推上去，它只会“保持旧镜像”。
+
+### 本地构建
+
+```bash
+docker build --platform linux/amd64 -t ghcr.io/github-inull/tpl-rtsp-mp4:latest .
+```
+
+或：
 
 ```bash
 sh scripts/build_image.sh
 ```
+
+本地开发时也可以设置 `IMAGE_REPO=tpl-rtsp-mp4 IMAGE_TAG=local` 后执行 `docker compose up -d --build`，避免覆盖 GHCR tag。
 
 镜像内的运行角色由 `APP_ROLE` 控制：
 
@@ -143,7 +195,7 @@ docker save tpl-rtsp-mp4:latest -o tpl-rtsp-mp4.tar
 docker load -i tpl-rtsp-mp4.tar
 ```
 
-如果 TrueNAS 的 Custom App 不支持 `build:`，就在别的机器（或 amd64 环境）构建镜像，再导入到 NAS；Compose 中 `recorder` 与 `web` 共用 `tpl-rtsp-mp4:latest` 镜像。两份 Compose 都固定 `platform: linux/amd64`，适配 x86_64 TrueNAS（J3455 等）。
+如果 TrueNAS 的 Custom App 不支持 `build:`，直接用 GHCR 镜像即可（见“GHCR 镜像”）：Compose 中 `recorder` 与 `web` 共用同一个 GHCR 镜像；两份 Compose 都固定 `platform: linux/amd64`，适配 x86_64 TrueNAS（J3455 等）。
 
 ## 数据目录
 
@@ -559,6 +611,8 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `APP_ROLE` | `all` | `web` / `recorder` / `all`；Compose 按服务设置 |
+| `IMAGE_REPO` | `ghcr.io/github-inull/tpl-rtsp-mp4` | Compose 使用的镜像仓库（无需传入容器） |
+| `IMAGE_TAG` | `latest` | 镜像标签；回滚可设为某个 commit 的完整 SHA |
 | `RTSP_URL` | 空 | recorder 必需；仅传给 recorder/all |
 | `LIVE_RTSP_URL` | 空（回退到 `RTSP_URL`） | web 实时预览源；Compose 只传给 web/all，建议使用摄像头子码流 |
 | `CAMERA_ID` | `camera1` | 摄像头 ID |

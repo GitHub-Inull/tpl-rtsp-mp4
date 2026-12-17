@@ -98,6 +98,28 @@ def test_live_preview_example_and_compose():
     assert 'LIVE_RTSP_URL' in all_env and 'LIVE_TRANSCODE' in all_env
 
 
+def test_ghcr_workflow_and_auto_update():
+    workflow = read('.github/workflows/publish-image.yml')
+    for token in (
+        'packages: write',
+        'ghcr.io',
+        'docker/build-push-action@v6',
+        'platforms: linux/amd64',
+        'branches: [main]',
+        'github.sha',
+        'secrets.GITHUB_TOKEN',
+        'workflow_dispatch',
+    ):
+        assert token in workflow, token
+    script = read('scripts/auto-update.sh')
+    assert 'docker compose pull' in script and 'docker compose up -d' in script
+    for name in ('docker-compose.yml', 'docker-compose.all.yml'):
+        services = yaml.safe_load(read(name))['services']
+        for service in services.values():
+            assert 'ghcr.io/github-inull/tpl-rtsp-mp4' in service['image']
+            assert 'IMAGE_TAG' in service['image']
+
+
 def test_readme_test_instructions():
     readme = read('README.md')
     assert 'tests/' in readme and 'requirements-dev.txt' in readme
