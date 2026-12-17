@@ -21,12 +21,19 @@ from pydantic import BaseModel, ConfigDict
 from .config import Settings, ensure_directories, load_settings
 from .db import Database
 from .indexer import RecordingIndexer
+from .live import (
+    LiveHlsManager,
+    LiveStartError,
+    LiveTimeoutError,
+    LiveUnavailableError,
+)
 from .media import (
     HlsBusyError,
     HlsManager,
     HlsTimeoutError,
     MediaError,
     RangeUnavailableError,
+    extract_thumbnail,
     resolve_range,
 )
 from .retention import RetentionManager, read_recorder_status, recorder_status_fresh
@@ -40,6 +47,7 @@ ensure_directories(settings)
 db = Database(settings.db_path)
 db.init()
 hls_manager = HlsManager(settings, db)
+live_manager = LiveHlsManager(settings)
 indexer = RecordingIndexer(settings, db)
 worker = MediaWorker(settings, db, hls_manager)
 retention = RetentionManager(settings, db)
@@ -52,6 +60,8 @@ async def lifespan(app: FastAPI):
     if not settings.api_token:
         LOGGER.warning("API_TOKEN is not set; POST /api/events is unauthenticated")
     hls_manager.cleanup_startup()
+    live_manager.cleanup_startup()
+    live_manager.start()
     indexer.start()
     worker.start()
     retention.start()
@@ -63,6 +73,7 @@ async def lifespan(app: FastAPI):
         indexer.stop()
         worker.stop()
         hls_manager.close_all()
+        live_manager.close_all()
         LOGGER.info("NAS service stopped")
 
 
@@ -216,6 +227,40 @@ def _export_payload(row: dict) -> dict:
         "actual_start_ms": row.get("actual_start_ms"),
         "actual_end_ms": row.get("actual_end_ms"),
         "download_url": download_url,
+    }
+
+
+def _segment_payload(row: dict) -> dict:
+    """Browser-safe view of one indexed MP4 segment.
+
+    The on-disk path stays server-side; the UI gets an id-based thumbnail URL
+    and real timestamps for playback/export.
+    """
+    path = Path(str(row.get("path") or ""))
+    has_file = bool(path.is_file())
+    size_bytes = 0
+    try:
+        size_bytes = int(path.stat().st_size) if has_file else int(row.get("size_bytes") or 0)
+    except (OSError, TypeError, ValueError):
+        size_bytes = int(row.get("size_bytes") or 0)
+    segment_id = int(row["id"])
+    return {
+        "id": segment_id,
+        "camera_id": row.get("camera_id"),
+        "start_ms": int(row.get("start_ms") or 0),
+        "end_ms": int(row.get("end_ms") or 0),
+        "duration_ms": int(row.get("duration_ms") or 0),
+        "status": row.get("status") or "available",
+        "has_file": has_file,
+        "size_bytes": size_bytes,
+        "video_codec": row.get("video_codec"),
+        "width": row.get("width"),
+        "height": row.get("height"),
+        "thumbnail_url": (
+            f"/api/segments/{segment_id}/thumbnail"
+            if has_file and (row.get("status") or "available") == "available"
+            else None
+        ),
     }
 
 
@@ -433,6 +478,8 @@ def info():
         "event_clip_enabled": settings.event_clip_enabled,
         "playback_transcode_default": settings.playback_transcode,
         "transcode_height": settings.transcode_height,
+        "live_available": bool(settings.live_rtsp_url),
+        "live_transcode": bool(settings.live_transcode),
         "max_play_seconds": settings.max_play_seconds,
         "max_export_seconds": settings.max_export_seconds,
         "range_gap_tolerance_ms": settings.range_gap_tolerance_ms,
@@ -476,6 +523,69 @@ def coverage(
         else:
             merged.append({"start_ms": start, "end_ms": end})
     return {"camera_id": settings.camera_id, "intervals": merged}
+
+
+# ---- segment browser ----------------------------------------------------
+
+
+@app.get("/api/segments")
+def list_segments(
+    limit: int = Query(default=12, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    camera_id: str | None = Query(default=None),
+):
+    camera = _camera_id(camera_id)
+    rows = db.list_segments_page(camera, limit=limit, offset=offset)
+    return {
+        "camera_id": camera,
+        "items": [_segment_payload(row) for row in rows],
+        "limit": limit,
+        "offset": offset,
+        "total": db.count_segments(camera),
+    }
+
+
+@app.get("/api/segments/{segment_id}/thumbnail")
+def segment_thumbnail(segment_id: int):
+    row = db.get_segment_by_id(segment_id)
+    if not row or (row.get("status") or "available") != "available":
+        raise HTTPException(status_code=404, detail="segment not found")
+    source = Path(str(row.get("path") or ""))
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail="segment file not found")
+
+    cache_dir = settings.cache_dir / "segment-thumbnails"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = cache_dir / f"{int(segment_id)}.jpg"
+    if cached.is_file() and cached.stat().st_size > 0:
+        return FileResponse(
+            cached,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    duration_ms = max(0, int(row.get("duration_ms") or row.get("end_ms", 0) - row.get("start_ms", 0)))
+    offset_ms = min(1000, max(0, duration_ms - 1000))
+    temp = cache_dir / f".{int(segment_id)}-{uuid.uuid4().hex}.jpg"
+    try:
+        try:
+            extract_thumbnail(settings, source, offset_ms, temp, width=320)
+        except MediaError as exc:
+            LOGGER.warning("segment thumbnail failed id=%s: %s", segment_id, exc)
+            raise HTTPException(status_code=503, detail="segment thumbnail unavailable") from exc
+        if not temp.is_file() or temp.stat().st_size <= 0:
+            raise HTTPException(status_code=503, detail="segment thumbnail unavailable")
+        os.replace(temp, cached)
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+    return FileResponse(
+        cached,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 # ---- playback / HLS -----------------------------------------------------
@@ -527,11 +637,35 @@ def delete_play(session_id: str):
     return {"deleted": True}
 
 
-@app.get("/hls/{session_id}/{filename}")
-def hls_file(session_id: str, filename: str):
-    path = hls_manager.resolve_file(session_id, filename)
-    if not path:
-        raise HTTPException(status_code=404, detail="HLS file not found")
+# ---- live RTSP preview --------------------------------------------------
+
+
+@app.get("/api/live")
+def live_status():
+    return live_manager.status()
+
+
+@app.post("/api/live/start")
+def start_live():
+    try:
+        return live_manager.ensure()
+    except LiveUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except LiveTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except LiveStartError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except MediaError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.delete("/api/live")
+def stop_live():
+    live_manager.stop()
+    return {"stopped": True}
+
+
+def _hls_file_response(path: Path) -> FileResponse:
     suffix = path.suffix.lower()
     if suffix == ".m3u8":
         media_type = "application/vnd.apple.mpegurl"
@@ -546,6 +680,22 @@ def hls_file(session_id: str, filename: str):
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         cache = "public, max-age=3600"
     return FileResponse(path, media_type=media_type, headers={"Cache-Control": cache})
+
+
+@app.get("/hls/{session_id}/{filename}")
+def hls_file(session_id: str, filename: str):
+    path = hls_manager.resolve_file(session_id, filename)
+    if not path:
+        raise HTTPException(status_code=404, detail="HLS file not found")
+    return _hls_file_response(path)
+
+
+@app.get("/live/{session_id}/{filename}")
+def live_file(session_id: str, filename: str):
+    path = live_manager.resolve_file(session_id, filename)
+    if not path:
+        raise HTTPException(status_code=404, detail="live HLS file not found")
+    return _hls_file_response(path)
 
 
 # ---- exports ------------------------------------------------------------

@@ -40,6 +40,10 @@ def _env_choice(name: str, default: str, choices: set[str]) -> str:
 class Settings:
     role: str
     rtsp_url: str
+    # Live preview source. Falls back to RTSP_URL for single-process/local runs;
+    # in the split Docker deployment the web container receives LIVE_RTSP_URL
+    # (normally the camera substream) without needing the recorder URL.
+    live_rtsp_url: str
     camera_id: str
     camera_name: str
 
@@ -73,6 +77,15 @@ class Settings:
     transcode_height: int
     transcode_preset: str
     transcode_crf: int
+
+    # Live preview HLS (served by the web role). LIVE_TRANSCODE defaults true
+    # so a normal browser can play the camera substream; set it false only when
+    # the browser/display supports the source codec (e.g. HEVC).
+    live_transcode: bool
+    live_segment_seconds: int
+    live_list_size: int
+    live_idle_seconds: int
+    live_start_timeout_seconds: int
 
     export_preset: str
     export_crf: int
@@ -143,6 +156,10 @@ class Settings:
     def recorder_status_path(self) -> Path:
         return self.status_dir / "recorder.json"
 
+    @property
+    def live_dir(self) -> Path:
+        return self.hls_dir / "live"
+
 
 def load_settings() -> Settings:
     data_dir = Path(os.getenv("DATA_DIR", "/data"))
@@ -160,6 +177,7 @@ def load_settings() -> Settings:
     return Settings(
         role=role,
         rtsp_url=os.getenv("RTSP_URL", "").strip(),
+        live_rtsp_url=(os.getenv("LIVE_RTSP_URL", "").strip() or os.getenv("RTSP_URL", "").strip()),
         camera_id=os.getenv("CAMERA_ID", "camera1").strip() or "camera1",
         camera_name=os.getenv("CAMERA_NAME", "室内监控").strip() or "室内监控",
         data_dir=data_dir,
@@ -186,6 +204,11 @@ def load_settings() -> Settings:
         transcode_height=max(144, _env_int("TRANSCODE_HEIGHT", 720)),
         transcode_preset=os.getenv("TRANSCODE_PRESET", "veryfast"),
         transcode_crf=_env_int("TRANSCODE_CRF", 23),
+        live_transcode=_env_bool("LIVE_TRANSCODE", True),
+        live_segment_seconds=max(1, _env_int("LIVE_HLS_SEGMENT_SECONDS", 2)),
+        live_list_size=max(2, _env_int("LIVE_HLS_LIST_SIZE", 6)),
+        live_idle_seconds=max(5, _env_int("LIVE_IDLE_SECONDS", 60)),
+        live_start_timeout_seconds=max(3, _env_int("LIVE_START_TIMEOUT_SECONDS", 25)),
         export_preset=os.getenv("EXPORT_PRESET", "veryfast"),
         export_crf=_env_int("EXPORT_CRF", 23),
         max_export_seconds=max(60, _env_int("MAX_EXPORT_SECONDS", 14400)),

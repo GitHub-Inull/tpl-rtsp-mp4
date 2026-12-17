@@ -22,6 +22,29 @@ def test_defaults(backend_env):
     assert s.min_free_space_gb == s.min_free_space_percent == 0
 
 
+def test_live_defaults_and_source_fallback(backend_env, monkeypatch):
+    s = load_settings()
+    assert s.live_rtsp_url == '' and s.live_transcode is True
+    assert (s.live_segment_seconds, s.live_list_size, s.live_idle_seconds,
+            s.live_start_timeout_seconds) == (2, 6, 60, 25)
+    monkeypatch.setenv('RTSP_URL', 'rtsp://recorder-only/main')
+    assert load_settings().live_rtsp_url == 'rtsp://recorder-only/main'
+    monkeypatch.setenv('LIVE_RTSP_URL', 'rtsp://preview/sub')
+    assert load_settings().live_rtsp_url == 'rtsp://preview/sub'
+
+
+@pytest.mark.parametrize('key,value,attr,expected', [
+    ('LIVE_TRANSCODE', 'false', 'live_transcode', False),
+    ('LIVE_HLS_SEGMENT_SECONDS', '0', 'live_segment_seconds', 1),
+    ('LIVE_HLS_LIST_SIZE', '1', 'live_list_size', 2),
+    ('LIVE_IDLE_SECONDS', '1', 'live_idle_seconds', 5),
+    ('LIVE_START_TIMEOUT_SECONDS', '0', 'live_start_timeout_seconds', 3),
+])
+def test_live_boundaries(backend_env, monkeypatch, key, value, attr, expected):
+    monkeypatch.setenv(key, value)
+    assert getattr(load_settings(), attr) == expected
+
+
 @pytest.mark.parametrize("key,value,expected", [
     ("SEGMENT_SECONDS", "0", 5), ("SEGMENT_SECONDS", "  ", 300),
     ("RECORD_FMP4", " YeS ", True), ("RECORD_AUDIO_MODE", " AAC ", "aac"),

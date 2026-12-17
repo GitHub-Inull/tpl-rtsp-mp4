@@ -58,6 +58,15 @@ services:
       MAX_HLS_SESSIONS: ${MAX_HLS_SESSIONS:-2}
       PLAYBACK_TRANSCODE: ${PLAYBACK_TRANSCODE:-false}
       TRANSCODE_HEIGHT: ${TRANSCODE_HEIGHT:-720}
+      # Live preview runs in the web container and needs its own RTSP source.
+      # Set LIVE_RTSP_URL to the camera substream (normally .../stream2) for
+      # low CPU; RTSP_URL is intentionally recorder-only in this layout.
+      LIVE_RTSP_URL: ${LIVE_RTSP_URL:-}
+      LIVE_TRANSCODE: ${LIVE_TRANSCODE:-true}
+      LIVE_HLS_SEGMENT_SECONDS: ${LIVE_HLS_SEGMENT_SECONDS:-2}
+      LIVE_HLS_LIST_SIZE: ${LIVE_HLS_LIST_SIZE:-6}
+      LIVE_IDLE_SECONDS: ${LIVE_IDLE_SECONDS:-60}
+      LIVE_START_TIMEOUT_SECONDS: ${LIVE_START_TIMEOUT_SECONDS:-25}
       MAX_PLAY_SECONDS: ${MAX_PLAY_SECONDS:-14400}
       MAX_EXPORT_SECONDS: ${MAX_EXPORT_SECONDS:-14400}
       HLS_WAIT_SECONDS: ${HLS_WAIT_SECONDS:-45}

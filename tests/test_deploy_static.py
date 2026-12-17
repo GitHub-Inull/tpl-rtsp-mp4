@@ -82,6 +82,22 @@ def test_compose(file, roles):
             assert env[key] == '${' + key + ':-' + str(value).lower() + '}'
 
 
+def test_live_preview_example_and_compose():
+    example = dict(re.findall(r'^([A-Z0-9_]+)=(.*)$', read('.env.example'), re.M))
+    assert example['LIVE_RTSP_URL'] == 'rtsp://USER:PASSWORD@CAMERA_HOST:23456/stream2'
+    assert example['LIVE_TRANSCODE'] == 'true'
+    assert example['LIVE_HLS_SEGMENT_SECONDS'] == '2'
+    assert example['LIVE_HLS_LIST_SIZE'] == '6'
+    assert example['LIVE_IDLE_SECONDS'] == '60'
+    assert example['LIVE_START_TIMEOUT_SECONDS'] == '25'
+    compose = yaml.safe_load(read('docker-compose.yml'))['services']
+    assert 'LIVE_RTSP_URL' in compose['web']['environment']
+    assert 'LIVE_TRANSCODE' in compose['web']['environment']
+    assert 'LIVE_RTSP_URL' not in compose['recorder']['environment']
+    all_env = yaml.safe_load(read('docker-compose.all.yml'))['services']['archive']['environment']
+    assert 'LIVE_RTSP_URL' in all_env and 'LIVE_TRANSCODE' in all_env
+
+
 def test_readme_test_instructions():
     readme = read('README.md')
     assert 'tests/' in readme and 'requirements-dev.txt' in readme
