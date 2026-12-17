@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RTSP Archive</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/hls.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">R</div>
+      <div>
+        <h1>RTSP 录像台</h1>
+        <p id="camera-name">读取中…</p>
+      </div>
+    </div>
+    <div class="top-status">
+      <span id="status-dot" class="dot"></span>
+      <span id="status-text">连接中…</span>
+      <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API 文档</a>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="playback">回放与导出</button>
+    <button class="tab" data-tab="events">事件</button>
+  </nav>
+
+  <main>
+    <section id="tab-playback" class="tab-panel">
+      <div class="card range-card">
+        <div class="card-head">
+          <h2>选择录像区间</h2>
+          <span id="latest-label" class="muted"></span>
+        </div>
+        <div class="range-grid">
+          <label>开始时间
+            <input id="start" type="datetime-local" step="1">
+          </label>
+          <label>结束时间
+            <input id="end" type="datetime-local" step="1">
+          </label>
+          <label>精确导出分辨率
+            <select id="exact-height">
+              <option value="0">原始分辨率（最慢）</option>
+              <option value="1080">1080p</option>
+              <option value="720">720p</option>
+            </select>
+          </label>
+        </div>
+        <label class="check">
+          <input id="transcode" type="checkbox">
+          兼容转码播放（H.264 720p，NAS CPU 压力较大）
+        </label>
+        <div class="actions">
+          <button id="play-btn" class="primary">播放区间</button>
+          <button id="export-fast">快速导出</button>
+          <button id="export-exact">精确导出</button>
+        </div>
+        <p class="hint">
+          快速模式使用原码流复制，起点会落在关键帧；精确模式会重新编码，按所选时间切边。
+          浏览器无法直接解码 4K HEVC 时，可勾选兼容转码播放，但 J3455 上速度较慢。
+        </p>
+      </div>
+
+      <div class="card player-card">
+        <div class="video-stage">
+          <video id="video" controls playsinline preload="metadata"></video>
+          <div id="player-placeholder" class="video-placeholder">选择 A–B 时间后在此播放</div>
+        </div>
+        <div id="player-info" class="player-info muted"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>导出任务</h2>
+          <button id="refresh-exports" class="text-button">刷新</button>
+        </div>
+        <div id="export-list" class="job-list"></div>
+      </div>
+    </section>
+
+    <section id="tab-events" class="tab-panel" hidden>
+      <div class="events-toolbar">
+        <div class="search-wrap">
+          <input id="event-search" type="search" placeholder="搜索转述文字…">
+          <button id="event-search-btn" class="text-button">搜索</button>
+        </div>
+        <div class="events-toolbar-right">
+          <span id="events-count" class="muted"></span>
+          <button id="refresh-events" class="text-button">刷新事件</button>
+        </div>
+      </div>
+      <div id="event-grid" class="event-grid"></div>
+      <div id="events-empty" class="empty-state" hidden>
+        <p>暂无事件。</p>
+        <p class="muted">外部检测设备调用 POST /api/events 后，事件会出现在这里。</p>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="event-dialog" class="modal">
+    <div class="modal-head">
+      <div>
+        <h2 id="event-modal-title">事件片段</h2>
+        <p id="event-modal-time" class="muted"></p>
+      </div>
+      <button id="event-modal-close" class="icon-button" aria-label="关闭">×</button>
+    </div>
+    <video id="event-video" controls playsinline></video>
+    <p id="event-modal-caption" class="modal-caption"></p>
+  </dialog>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

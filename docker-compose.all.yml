@@ -1,0 +1,45 @@
+services:
+  archive:
+    image: tpl-rtsp-mp4:latest
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    environment:
+      APP_ROLE: all
+      TZ: UTC
+      DATA_DIR: /data
+      WEB_PORT: 8080
+      CAMERA_ID: ${CAMERA_ID:-camera1}
+      CAMERA_NAME: ${CAMERA_NAME:-室内监控}
+      RTSP_URL: ${RTSP_URL:?Set RTSP_URL in .env}
+      API_TOKEN: ${API_TOKEN:-}
+      SEGMENT_SECONDS: ${SEGMENT_SECONDS:-3600}
+      SEGMENT_AT_CLOCKTIME: ${SEGMENT_AT_CLOCKTIME:-false}
+      RTSP_TIMEOUT_US: ${RTSP_TIMEOUT_US:-15000000}
+      INDEX_INTERVAL_SECONDS: ${INDEX_INTERVAL_SECONDS:-30}
+      INDEX_STABLE_SECONDS: ${INDEX_STABLE_SECONDS:-15}
+      INDEX_ON_START: ${INDEX_ON_START:-true}
+      HLS_SEGMENT_SECONDS: ${HLS_SEGMENT_SECONDS:-4}
+      HLS_SESSION_TTL_SECONDS: ${HLS_SESSION_TTL_SECONDS:-1800}
+      MAX_HLS_SESSIONS: ${MAX_HLS_SESSIONS:-2}
+      PLAYBACK_TRANSCODE: ${PLAYBACK_TRANSCODE:-false}
+      TRANSCODE_HEIGHT: ${TRANSCODE_HEIGHT:-720}
+      MAX_PLAY_SECONDS: ${MAX_PLAY_SECONDS:-14400}
+      MAX_EXPORT_SECONDS: ${MAX_EXPORT_SECONDS:-14400}
+      EVENT_CLIP_ENABLED: ${EVENT_CLIP_ENABLED:-true}
+      EVENT_CLIP_TRANSCODE: ${EVENT_CLIP_TRANSCODE:-true}
+      EVENT_CLIP_HEIGHT: ${EVENT_CLIP_HEIGHT:-720}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ${DATA_HOST_PATH:-./data}:/data
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
