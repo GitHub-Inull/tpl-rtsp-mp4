@@ -120,6 +120,32 @@ def test_ghcr_workflow_and_auto_update():
             assert 'IMAGE_TAG' in service['image']
 
 
+def test_truenas_custom_app_yamls_are_self_contained():
+    expected = {
+        'truenas-custom-app.yml': {'web': 'web', 'recorder': 'recorder'},
+        'truenas-custom-app-single.yml': {'archive': 'all'},
+    }
+    for filename, roles in expected.items():
+        data = yaml.safe_load(read(filename))
+        assert set(data['services']) == set(roles)
+        for name, role in roles.items():
+            service = data['services'][name]
+            assert service['image'] == 'ghcr.io/github-inull/tpl-rtsp-mp4:latest'
+            assert 'build' not in service and 'env_file' not in service
+            env = service['environment']
+            assert env['APP_ROLE'] == role
+            assert env['DATA_DIR'] == '/data'
+            assert '/mnt/pool/apps/tpl-rtsp-mp4/data:/data' in service['volumes']
+            for value in env.values():
+                assert '${' not in str(value)
+        assert data['services'][list(roles)[0]]['ports'] == ['8080:8080']
+    two = yaml.safe_load(read('truenas-custom-app.yml'))['services']
+    assert two['web']['environment']['LIVE_RTSP_URL'].endswith('/stream2')
+    assert two['recorder']['environment']['RTSP_URL'].endswith('/stream1')
+    assert 'RTSP_URL' not in two['web']['environment']
+    assert 'LIVE_RTSP_URL' not in two['recorder']['environment']
+
+
 def test_readme_test_instructions():
     readme = read('README.md')
     assert 'tests/' in readme and 'requirements-dev.txt' in readme
