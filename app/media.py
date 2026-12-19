@@ -919,7 +919,16 @@ def _run_ffmpeg_with_progress(
     if return_code != 0:
         if remove_output_on_failure:
             _remove_quietly(output_path)
-        error = _tail_text(log_path) or f"ffmpeg exited with code {return_code}"
+        error = _tail_text(log_path)
+        if return_code in (-9, 137):
+            hint = (
+                "ffmpeg was killed by SIGKILL (code -9): the system likely ran out of "
+                "memory (OOM). Lower the exact export resolution (720p/1080p) or free "
+                "NAS memory."
+            )
+            error = f"{error}\n{hint}" if error else hint
+        if not error:
+            error = f"ffmpeg exited with code {return_code}"
         raise MediaError(error)
     if not output_path.is_file() or output_path.stat().st_size == 0:
         if remove_output_on_failure:
