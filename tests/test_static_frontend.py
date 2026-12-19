@@ -114,6 +114,17 @@ def test_live_default_button_and_playback_wiring(page):
     assert 'startLive(true)' in init
 
 
+def test_exact_export_defaults_to_memory_friendly_height(page):
+    html = (STATIC / 'index.html').read_text(encoding='utf-8')
+    select = re.search(r'<select id="exact-height">(.*?)</select>', html, re.S)
+    assert select
+    options = re.findall(r'<option value="([^"]+)"([^>]*)>([^<]+)</option>', select.group(1))
+    assert options[0][0] == '720'
+    assert 'selected' in options[0][1]
+    assert {'720', '1080', '0'} <= {value for value, _, _ in options}
+    assert '原始分辨率' in select.group(1) and '内存不足' in select.group(1)
+
+
 def test_health_polling_and_dynamic_tiles(page):
     assert 'startHealthPolling()' in function('init')
     assert re.search(r'setInterval\(.*loadHealth\(', function('startHealthPolling'))

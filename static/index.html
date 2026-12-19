@@ -98,9 +98,9 @@
           </label>
           <label>精确导出分辨率
             <select id="exact-height">
-              <option value="0">原始分辨率（最慢）</option>
+              <option value="720" selected>720p（推荐，低内存）</option>
               <option value="1080">1080p</option>
-              <option value="720">720p</option>
+              <option value="0">原始分辨率（4K 重编码，内存不足会失败）</option>
             </select>
           </label>
         </div>
@@ -128,6 +128,7 @@
           实时播放使用摄像头 RTSP 实时转成 HLS，默认使用子码流（需配置 LIVE_RTSP_URL）；
           开始/结束时间支持毫秒精度（例如 700ms 的事件回放不会被取整）。
           快速模式使用原码流复制，起点会落在关键帧；精确模式会重新编码，按所选时间切边。
+          精确模式默认 720p；3.5 GB 内存上选择“原始分辨率”重编码 4K 可能因内存不足被系统终止，请改用 720p/1080p 或快速导出。
           浏览器无法直接解码 4K HEVC 时，可勾选兼容转码播放，但 J3455 上速度较慢。
         </p>
       </div>

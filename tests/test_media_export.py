@@ -47,6 +47,23 @@ def test_no_unverifiable_or_overlong_export(camera, monkeypatch, duration):
     assert not camera.output.exists()
 
 
+def test_sigkill_export_reports_likely_oom(camera, monkeypatch):
+    camera.add(0)
+    proc = Mock(stdout=[], returncode=-9)
+    proc.wait.return_value = -9
+    monkeypatch.setattr(
+        media, 'subprocess',
+        SimpleNamespace(Popen=Mock(return_value=proc), PIPE=-1),
+    )
+    with pytest.raises(media.MediaError) as error:
+        camera.clip(0, 2000)
+    message = str(error.value)
+    assert 'code -9' in message
+    assert 'out of memory' in message
+    assert '720p' in message
+    assert not camera.output.exists()
+
+
 def test_clip_total_timeout_includes_planning(camera, monkeypatch):
     camera.add(0)
     # Simulate 7 seconds spent before FFmpeg starts. Trigger the real kill
