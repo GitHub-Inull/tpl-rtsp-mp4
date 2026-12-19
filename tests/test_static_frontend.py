@@ -128,7 +128,7 @@ def test_live_default_button_and_playback_wiring(page):
 
 
 def test_exact_export_defaults_to_original_resolution(page):
-    html = (STATIC / 'index.html').read_text(encoding='utf-8')
+    html = TEMPLATE_HTML
     select = re.search(r'<select id="exact-height">(.*?)</select>', html, re.S)
     assert select
     options = re.findall(r'<option value="([^"]+)"([^>]*)>([^<]+)</option>', select.group(1))
