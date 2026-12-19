@@ -148,6 +148,28 @@ cd /mnt/pool/apps/tpl-rtsp-mp4 && /bin/sh scripts/auto-update.sh
 - 更新前建议备份 `/data`（至少 `app.db`）；应用会自动执行 SQLite 迁移，数据卷不会被镜像更新删除；
 - 不要用 Watchtower 代替 CI：Watchtower 只会拉 registry 镜像，不会从 Git 构建；如果镜像没有先由 Actions 推上去，它只会“保持旧镜像”。
 
+### TrueNAS SCALE Custom App（YAML）
+
+如果你使用 TrueNAS SCALE 的 **Custom App（YAML）**，不要使用仓库里的 `.env` / `docker-compose.yml` 直接粘贴：`.env` 不会被 Custom App 读取，容器内的 `/app/.env` 也不会持久化。
+
+使用仓库提供的内联配置版本：
+
+- [truenas-custom-app.yml](truenas-custom-app.yml)：推荐的双容器版本（`web` + `recorder`）；
+- [truenas-custom-app-single.yml](truenas-custom-app-single.yml)：TrueNAS 版本只支持单服务时使用（`archive`，`APP_ROLE=all`）。
+
+使用前：
+
+1. 把 YAML 中所有占位符替换为实际值：
+   - `/mnt/pool/apps/tpl-rtsp-mp4/data`（宿主机 dataset 路径）；
+   - `rtsp://USER:PASSWORD@CAMERA_HOST:23456/stream1`（主码流，录像）；
+   - `rtsp://USER:PASSWORD@CAMERA_HOST:23456/stream2`（子码流，实时预览）；
+   - `replace-with-a-long-random-token`（`API_TOKEN`）。
+2. 在 TrueNAS 上创建数据 dataset，并确认容器（root）可写；`/data` 中保存录像、`app.db`、事件、导出、缓存和状态。
+3. 把 YAML 粘贴到 Custom App；配置全部在 `environment:` 里，不再需要 `.env`。
+4. 修改配置时编辑 Custom App YAML 后重新部署，而不是 `docker exec` 改容器内文件。
+
+注意：`scripts/auto-update.sh` 是给**宿主机 `docker compose` 项目**的；TrueNAS 托管的自定义应用不一定会读取宿主机的 compose 文件，因此该 cron 不能保证更新 Custom App。Custom App 的镜像更新请通过 TrueNAS 的应用更新/重新部署流程（或把 YAML 中的镜像改为目标 commit SHA 后重新部署）；如需在 Custom App 内自动跟随 GHCR，可再考虑 Watchtower（需要 Docker socket，安全性与 TrueNAS 版本兼容性需评估）。
+
 ### 本地构建
 
 ```bash
@@ -727,11 +749,12 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 
 本次审计修复环境（以及审计报告环境）**没有可用的 Docker Engine**，因此以下项目没有实际执行，仅做了静态/逻辑验证：
 
-- Docker 镜像构建（`docker build`）、`docker compose up`、`docker compose -f docker-compose.all.yml up`；
+- 真实 Docker `compose up`、双容器/单容器实际运行；镜像已由 GitHub Actions 成功构建并推送 GHCR（本机仍无 Docker Engine）；
 - 容器内 `HEALTHCHECK` 的真实执行与状态切换（web/recorder/all 三种角色、unhealthy→healthy 恢复、`/proc` 中 FFmpeg PID 检查）；
 - 容器重启/停止/信号处理、单容器录像子进程监督与重启上限、双容器升级时录像不中断；
 - 孤儿 FFmpeg 清理在真实 Linux/Docker 容器内的 `/proc/<pid>` 归属判定与终止路径（recorder 在 Windows 上做过杀进程/重启路径测试；容器内未验证）；
-- TrueNAS Dataset 挂载权限、root/非 root 运行、TrueNAS Custom App 是否支持 `build:`、ZFS 配额/快照对空间回收的影响；
+- TrueNAS SCALE Custom App YAML 的实际导入、是否支持多 service、应用更新/重新部署是否拉取新的 GHCR 镜像、TrueNAS Cron 任务；本机仅对 YAML 结构和字段做了静态校验；
+- TrueNAS Dataset 挂载权限、root/非 root 运行、ZFS 配额/快照对空间回收的影响；
 - 真实 TP-Link 摄像头（4K HEVC 主码流）与真实 G.711 A-law/μ-law 音频；HLS/导出定位与事件切片在真实 HEVC 上的正确性；
 - 实时预览在 Docker/TrueNAS/长时间断流下的自动重连、空闲停止、多客户端并发和摄像头连接数上限；本机已用真实 TP-Link 子码流验证 HLS 生成；
 - 分片缩略图在 4K HEVC/JPEG 色彩范围、并发请求和大量分片下的耗时与失败回退；本机仅验证了 API/缓存与真实子码流 HLS，未做 4K 批量缩略图压测；

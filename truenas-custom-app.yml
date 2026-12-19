@@ -1,0 +1,139 @@
+# TrueNAS SCALE Custom App (YAML) — recommended two-container deployment.
+#
+# This is the TrueNAS Custom App form of docker-compose.yml:
+#   - no .env file is read by the app and no .env is stored in the container;
+#   - all configuration is inline under environment:;
+#   - /data is a persistent host dataset mount;
+#   - image comes from GHCR (public).
+#
+# Before pasting:
+#   1. Replace EVERY placeholder below:
+#        - /mnt/pool/apps/tpl-rtsp-mp4/data
+#        - rtsp://USER:PASSWORD@CAMERA_HOST:23456/stream1
+#        - rtsp://USER:PASSWORD@CAMERA_HOST:23456/stream2
+#        - replace-with-a-long-random-token
+#   2. In TrueNAS, create the dataset and make sure it is writable by root.
+#   3. Use the "two container" YAML if your TrueNAS version supports multiple
+#      services in a Custom App. If it only supports one service, use
+#      truenas-custom-app-single.yml instead.
+#
+# Data persisted in /data: recordings, app.db, event clips/thumbnails, exports,
+# HLS/cache and recorder status. Editing files under /app (inside the container)
+# is lost on recreate and must never be used for configuration.
+#
+# NOTE: scripts/auto-update.sh is for a normal docker compose checkout on a
+# NAS/host, not for a TrueNAS-managed Custom App. For this YAML, update the
+# image tag/app in TrueNAS or use its app update/redeploy path.
+services:
+  web:
+    image: ghcr.io/github-inull/tpl-rtsp-mp4:latest
+    platform: linux/amd64
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    ports:
+      - "8080:8080"
+    volumes:
+      - /mnt/pool/apps/tpl-rtsp-mp4/data:/data
+    environment:
+      APP_ROLE: web
+      TZ: UTC
+      DATA_DIR: /data
+      WEB_PORT: "8080"
+      CAMERA_ID: camera1
+      CAMERA_NAME: "室内监控"
+      API_TOKEN: "replace-with-a-long-random-token"
+
+      # Recording timeline shared with the recorder (also used by retention).
+      SEGMENT_SECONDS: "300"
+      SEGMENT_AT_CLOCKTIME: "false"
+      RTSP_TIMEOUT_US: "15000000"
+
+      # Indexing.
+      INDEX_INTERVAL_SECONDS: "30"
+      INDEX_STABLE_SECONDS: "15"
+      INDEX_ON_START: "true"
+      INDEX_RECENT_DAYS: "2"
+      INDEX_FULL_SCAN_INTERVAL_SECONDS: "21600"
+      INDEX_MISSING_CONFIRMATIONS: "2"
+      INDEX_MISSING_MAX_RATIO: "0.9"
+      SEGMENT_BOUNDARY_SNAP_MS: "100"
+
+      # Recorded A/B playback and exports.
+      PLAYBACK_TRANSCODE: "false"
+      TRANSCODE_HEIGHT: "720"
+      HLS_SEGMENT_SECONDS: "4"
+      HLS_SESSION_TTL_SECONDS: "1800"
+      MAX_HLS_SESSIONS: "2"
+      MAX_PLAY_SECONDS: "14400"
+      MAX_EXPORT_SECONDS: "14400"
+      HLS_WAIT_SECONDS: "45"
+      HLS_TRANSCODE_WAIT_SECONDS: "180"
+      RANGE_GAP_TOLERANCE_MS: "500"
+      CLIP_TIMEOUT_SECONDS: "1800"
+
+      # Real-time RTSP preview. Use the camera substream here.
+      LIVE_RTSP_URL: "rtsp://USER:PASSWORD@CAMERA_HOST:23456/stream2"
+      LIVE_TRANSCODE: "true"
+      LIVE_HLS_SEGMENT_SECONDS: "2"
+      LIVE_HLS_LIST_SIZE: "6"
+      LIVE_IDLE_SECONDS: "60"
+      LIVE_START_TIMEOUT_SECONDS: "25"
+
+      # Event clips and retry queue.
+      EVENT_CLIP_ENABLED: "true"
+      EVENT_CLIP_TRANSCODE: "true"
+      EVENT_CLIP_HEIGHT: "720"
+      EVENT_RETRY_BASE_SECONDS: "30"
+      EVENT_RETRY_MAX_SECONDS: "1800"
+      EVENT_MAX_RETRIES: "20"
+      EVENT_MAX_WAIT_SECONDS: "7200"
+      EVENT_MISSING_CONFIRMATIONS: "2"
+
+      # Retention / disk watermark; set a category to 0 to disable it.
+      RECORD_RETENTION_DAYS: "60"
+      EVENT_RETENTION_DAYS: "90"
+      EXPORT_RETENTION_DAYS: "7"
+      MIN_FREE_SPACE_GB: "100"
+      MIN_FREE_SPACE_PERCENT: "10"
+      RETENTION_INTERVAL_SECONDS: "3600"
+      RETENTION_TEMP_MAX_AGE_SECONDS: "3600"
+
+      # Health thresholds (image has a role-aware HEALTHCHECK).
+      RECORDER_STATUS_MAX_AGE_SECONDS: "15"
+      RECORDER_MAX_WRITE_AGE_SECONDS: "30"
+      WORKER_HEARTBEAT_STALE_SECONDS: "15"
+      INDEXER_HEARTBEAT_STALE_SECONDS: "120"
+      LOG_LEVEL: INFO
+
+  recorder:
+    image: ghcr.io/github-inull/tpl-rtsp-mp4:latest
+    platform: linux/amd64
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    volumes:
+      - /mnt/pool/apps/tpl-rtsp-mp4/data:/data
+    environment:
+      APP_ROLE: recorder
+      TZ: UTC
+      DATA_DIR: /data
+      CAMERA_ID: camera1
+      CAMERA_NAME: "室内监控"
+
+      # Main stream for recording.
+      RTSP_URL: "rtsp://USER:PASSWORD@CAMERA_HOST:23456/stream1"
+      SEGMENT_SECONDS: "300"
+      SEGMENT_AT_CLOCKTIME: "false"
+      RTSP_TIMEOUT_US: "15000000"
+
+      # Audio compatibility: auto copies AAC and only transcodes G.711-like
+      # audio to AAC; video is always stream-copied.
+      RECORD_AUDIO_MODE: auto
+      RECORD_AUDIO_BITRATE: "64k"
+      RECORD_FMP4: "false"
+      RECORD_STALL_TIMEOUT_SECONDS: "60"
+
+      RECORDER_STATUS_MAX_AGE_SECONDS: "15"
+      RECORDER_MAX_WRITE_AGE_SECONDS: "30"
+      LOG_LEVEL: INFO
