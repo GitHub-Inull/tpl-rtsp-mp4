@@ -52,6 +52,26 @@ def test_application_and_example_defaults(monkeypatch, tmp_path):
     assert healthcheck.DEFAULT_MAX_WRITE_AGE_SECONDS == settings.recorder_max_write_age_seconds
 
 
+def test_auth_env_example_and_compose_defaults():
+    auth = {
+        'AUTH_SESSION_TTL_SECONDS': '604800',
+        'AUTH_COOKIE_SECURE': 'false',
+        'AUTH_MAX_FAILED_ATTEMPTS': '10',
+        'AUTH_LOCKOUT_SECONDS': '900',
+        'AUDIT_LOG_RETENTION_DAYS': '0',
+    }
+    example = dict(re.findall(r'^([A-Z0-9_]+)=(.*)$', read('.env.example'), re.M))
+    for key, value in auth.items():
+        assert example[key] == value
+    two = yaml.safe_load(read('docker-compose.yml'))['services']
+    single = yaml.safe_load(read('docker-compose.all.yml'))['services']['archive']
+    for service in (two['web'], single):
+        for key, value in auth.items():
+            assert service['environment'][key] == '${' + key + ':-' + value + '}'
+    for key in auth:
+        assert key not in two['recorder']['environment']
+
+
 @pytest.mark.parametrize('file,roles', [('docker-compose.yml', {'web': 'web', 'recorder': 'recorder'}),
                                         ('docker-compose.all.yml', {'archive': 'all'})])
 def test_compose(file, roles):

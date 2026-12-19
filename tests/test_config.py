@@ -20,6 +20,9 @@ def test_defaults(backend_env):
     assert (s.index_missing_confirmations, s.index_missing_max_ratio) == (2, 0.9)
     assert s.record_retention_days == s.event_retention_days == s.export_retention_days == 0
     assert s.min_free_space_gb == s.min_free_space_percent == 0
+    assert (s.auth_session_ttl_seconds, s.auth_cookie_secure) == (604800, False)
+    assert (s.auth_max_failed_attempts, s.auth_lockout_seconds) == (10, 900)
+    assert s.audit_log_retention_days == 0
 
 
 def test_live_defaults_and_source_fallback(backend_env, monkeypatch):
@@ -58,6 +61,14 @@ def test_live_boundaries(backend_env, monkeypatch, key, value, attr, expected):
     ("RECORD_RETENTION_DAYS", "-1", 0), ("EVENT_RETENTION_DAYS", "0.25", 0.25),
     ("EXPORT_RETENTION_DAYS", "-7", 0), ("MIN_FREE_SPACE_GB", "-1", 0),
     ("MIN_FREE_SPACE_PERCENT", "101", 100), ("MIN_FREE_SPACE_PERCENT", "-1", 0),
+    ("AUTH_SESSION_TTL_SECONDS", "0", 300), ("AUTH_SESSION_TTL_SECONDS", "99999999", 2592000),
+    ("AUTH_COOKIE_SECURE", " YeS ", True), ("AUTH_COOKIE_SECURE", "0", False),
+    ("AUTH_MAX_FAILED_ATTEMPTS", "0", 1), ("AUTH_MAX_FAILED_ATTEMPTS", "101", 100),
+    ("AUTH_LOCKOUT_SECONDS", "-1", 0), ("AUTH_LOCKOUT_SECONDS", "86401", 86400),
+    ("AUDIT_LOG_RETENTION_DAYS", "-1", 0), ("AUDIT_LOG_RETENTION_DAYS", "0.5", 0.5),
+    ("AUDIT_LOG_RETENTION_DAYS", "nan", 0), ("AUDIT_LOG_RETENTION_DAYS", "inf", 0),
+    ("AUDIT_LOG_RETENTION_DAYS", "-inf", 0),
+    ("RECORD_RETENTION_DAYS", "NaN", 0), ("MIN_FREE_SPACE_GB", "inf", 0),
 ])
 def test_boundaries(backend_env, monkeypatch, key, value, expected):
     monkeypatch.setenv(key, value)

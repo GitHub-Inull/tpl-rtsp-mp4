@@ -6,6 +6,9 @@ from pathlib import Path
 import pytest
 
 STATIC = Path(__file__).resolve().parents[1] / 'static'
+# The SPA template is intentionally outside the public static tree (M4).
+TEMPLATE = Path(__file__).resolve().parents[1] / 'app' / 'templates' / 'index.html'
+TEMPLATE_HTML = TEMPLATE.read_text(encoding='utf-8')
 JS = (STATIC / 'app.js').read_text(encoding='utf-8')
 
 
@@ -27,7 +30,7 @@ class Page(HTMLParser):
 @pytest.fixture(scope='module')
 def page():
     html = Page()
-    html.feed((STATIC / 'index.html').read_text(encoding='utf-8'))
+    html.feed(TEMPLATE_HTML)
     html.close()
     return html
 
@@ -80,21 +83,31 @@ def test_pager_and_query(page, kind, loader):
     code = function(loader)
     assert f'state.{kind}Offset' in code and 'payload.total' in code
     query = re.search(rf'/api/{kind}\?([^`]+)', code).group(1)
+    # List loaders may append an optional `${audit}` suffix for user-triggered
+    # requests; the required paging params must still be present.
+    query = re.sub(r'\$\{audit\}$', '', query)
     assert {'limit=${limit}', 'offset=${offset}'} <= set(query.split('&'))
 
 
-def test_tabs_include_segments_after_playback_and_events(page):
-    html = (STATIC / 'index.html').read_text(encoding='utf-8')
+def test_tabs_include_segments_events_users_and_audit(page):
+    html = TEMPLATE_HTML
     tabs = re.findall(r'<button class="tab[^"]*" data-tab="([^"]+)">([^<]+)</button>', html)
-    assert tabs == [('playback', '回放与导出'), ('segments', '分片'), ('events', '事件')]
+    assert tabs == [
+        ('playback', '回放与导出'),
+        ('segments', '分片'),
+        ('events', '事件'),
+        ('users', '用户'),
+        ('audit', '行为日志'),
+    ]
     assert page.elements['segments-pager'] is not None
     assert page.elements['segments-count'] is not None
     assert {'tab-segments', 'segment-grid', 'segments-empty',
             'segments-prev', 'segments-next', 'segments-page-info'} <= page.elements.keys()
+    assert {'tab-users', 'tab-audit'} <= page.elements.keys()
 
 
 def test_live_default_button_and_playback_wiring(page):
-    html = (STATIC / 'index.html').read_text(encoding='utf-8')
+    html = TEMPLATE_HTML
     assert html.index('id="live-btn"') < html.index('id="play-btn"')
     assert page.elements['live-btn']['type'] == 'button'
     init = function('init')

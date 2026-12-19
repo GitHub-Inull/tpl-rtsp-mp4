@@ -3,6 +3,8 @@
 import sqlite3
 from contextlib import closing
 
+import pytest
+
 from app.db import Database
 
 
@@ -74,3 +76,87 @@ def test_upgrade_preserves_rows_defaults_and_subsequent_writes(backend_settings)
     with closing(db.connect()) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_auth_tables_and_indexes_are_created_on_an_old_database(backend_settings):
+    path = backend_settings.db_path
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(BASELINE)
+    db = Database(path)
+    db.init()
+
+    with closing(db.connect()) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+    assert {"segments", "events", "export_jobs", "users", "auth_sessions", "audit_logs"} <= tables
+    assert {
+        "idx_auth_sessions_user",
+        "idx_auth_sessions_expires",
+        "idx_audit_logs_ts",
+        "idx_audit_logs_action_ts",
+        "idx_audit_logs_actor_ts",
+    } <= indexes
+
+    # users.username is unique and case-insensitive; hashes are stored as-is
+    # (the database never sees a plaintext password from the API).
+    alice = db.create_user("Alice", "stored-hash")
+    assert alice["username"] == "Alice" and alice["last_login_ms"] is None
+    assert db.count_users() == 1
+    assert db.get_user_by_username("alice")["id"] == alice["id"]
+    with pytest.raises(sqlite3.IntegrityError):
+        db.create_user("alice", "other-hash")
+    assert db.create_user("bob", "other-hash")["username"] == "bob"
+    assert db.create_first_user("carol", "other-hash") is None
+    assert db.count_users() == 2
+
+    # update_user_password / update_user_last_login / delete user sessions.
+    assert db.update_user_password(alice["id"], "new-hash")
+    assert db.get_user(alice["id"])["password_hash"] == "new-hash"
+    assert db.update_user_last_login(alice["id"])
+    assert isinstance(db.get_user(alice["id"])["last_login_ms"], int)
+
+    future = 4_000_000_000_000
+    db.create_session("token-a", alice["id"], future)
+    db.create_session("token-b", alice["id"], future)
+    db.create_session("token-gone", alice["id"], 1)
+    assert db.get_session("token-a")["username"] == "Alice"
+    assert db.get_session("token-gone") is None  # expired rows are removed
+    assert db.delete_user_sessions(alice["id"], keep_token_hash="token-a") == 1
+    assert db.get_session("token-a") is not None
+    assert db.get_session("token-b") is None
+    assert db.delete_session("token-a") is True
+    assert db.get_session("token-a") is None
+    db.create_session("token-expired", alice["id"], 1)
+    assert db.delete_expired_sessions(2) == 1
+
+    # audit log insert/filter/pagination/delete.
+    db.insert_audit_log(action="a.one", actor="Alice", target="t1", detail={"n": 1}, ts_ms=100)
+    db.insert_audit_log(action="a.two", actor="Bob", target="t2", detail=None, success=False, ts_ms=200)
+    db.insert_audit_log(action="a.one", actor="Alice", target="t3", detail='{"raw":true}', ts_ms=300)
+    rows = db.list_audit_logs(action="a.one", actor="Alice", limit=1, offset=1)
+    assert [row["target"] for row in rows] == ["t1"]
+    assert db.count_audit_logs(action="a.one") == 2
+    assert db.count_audit_logs(action="a.one", actor="Alice", since_ms=200) == 1
+    assert db.count_audit_logs(since_ms=250, until_ms=1000) == 1
+    failed = db.list_audit_logs(action="a.two")[0]
+    assert failed["success"] == 0 and failed["detail"] is None
+    stored = db.list_audit_logs(action="a.one", limit=1, offset=0)[0]
+    assert stored["detail"] == '{"raw":true}'
+    assert db.delete_audit_logs_older_than(250) == 2
+    assert db.count_audit_logs() == 1
+
+    # Deleting a user also removes their sessions.
+    db.create_session("bob-session", db.get_user_by_username("bob")["id"], future)
+    assert db.delete_user(db.get_user_by_username("bob")["id"]) is True
+    assert db.get_user_by_username("bob") is None
+    assert db.get_session("bob-session") is None

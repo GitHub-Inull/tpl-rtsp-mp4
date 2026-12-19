@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +26,12 @@ def _env_float(name: str, default: float) -> float:
     value = os.getenv(name)
     if value is None or value.strip() == "":
         return default
-    return float(value)
+    parsed = float(value)
+    # NaN/inf are not usable day/window values; treat them like a missing or
+    # malformed setting by falling back to the documented safe default.
+    if not math.isfinite(parsed):
+        return default
+    return parsed
 
 
 def _env_choice(name: str, default: str, choices: set[str]) -> str:
@@ -139,6 +145,13 @@ class Settings:
     host: str
     port: int
 
+    # Web session authentication / audit log retention.
+    auth_session_ttl_seconds: int
+    auth_cookie_secure: bool
+    auth_max_failed_attempts: int
+    auth_lockout_seconds: int
+    audit_log_retention_days: float
+
     ffmpeg_bin: str
     ffprobe_bin: str
     rtsp_timeout_us: int
@@ -248,6 +261,15 @@ def load_settings() -> Settings:
         api_token=os.getenv("API_TOKEN", "").strip(),
         host=os.getenv("WEB_HOST", "0.0.0.0"),
         port=_env_int("WEB_PORT", 8080),
+        auth_session_ttl_seconds=min(
+            2_592_000, max(300, _env_int("AUTH_SESSION_TTL_SECONDS", 604800))
+        ),
+        auth_cookie_secure=_env_bool("AUTH_COOKIE_SECURE", False),
+        auth_max_failed_attempts=min(
+            100, max(1, _env_int("AUTH_MAX_FAILED_ATTEMPTS", 10))
+        ),
+        auth_lockout_seconds=min(86_400, max(0, _env_int("AUTH_LOCKOUT_SECONDS", 900))),
+        audit_log_retention_days=max(0.0, _env_float("AUDIT_LOG_RETENTION_DAYS", 0.0)),
         ffmpeg_bin=os.getenv("FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=os.getenv("FFPROBE_BIN", "ffprobe"),
         rtsp_timeout_us=max(1_000_000, _env_int("RTSP_TIMEOUT_US", 15_000_000)),

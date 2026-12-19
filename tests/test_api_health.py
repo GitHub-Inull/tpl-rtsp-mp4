@@ -115,8 +115,21 @@ def test_real_web_http_smoke(web, monkeypatch):
                 time.sleep(0.02)
             assert server.started
             with httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False) as http:
-                assert '/static/app.js' in http.get('/').text
+                # Without a session the SPA redirects to /login, while the
+                # health probe and static assets stay public.
+                page = http.get('/')
+                assert page.status_code == 302 and page.headers.get('location') == '/login'
+                assert http.get('/login').status_code == 200
                 assert http.get('/static/app.js').status_code == 200
+                # First-run setup establishes the session cookie; the SPA is
+                # then reachable with that cookie.
+                setup = http.post(
+                    '/api/setup',
+                    json={'username': 'smoke-admin', 'password': 'smoke-password-123'},
+                    headers={'X-Requested-With': 'XMLHttpRequest'},
+                )
+                assert setup.status_code == 200, setup.text
+                assert '/static/app.js' in http.get('/').text
                 health = http.get('/api/health').json()
                 while not health['ok'] and time.monotonic() < deadline:
                     time.sleep(0.05)

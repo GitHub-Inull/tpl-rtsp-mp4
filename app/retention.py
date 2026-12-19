@@ -83,6 +83,8 @@ class RetentionManager:
             "exports": 0,
             "temp_files": 0,
             "bytes_freed": 0,
+            "audit_logs": 0,
+            "sessions": 0,
         }
         self.last_watermark_freed_bytes = 0
 
@@ -123,6 +125,10 @@ class RetentionManager:
     def export_retention_enabled(self) -> bool:
         return self.settings.export_retention_days > 0
 
+    @property
+    def audit_log_retention_enabled(self) -> bool:
+        return self.settings.audit_log_retention_days > 0
+
     def watermark_target_bytes(self, total_bytes: int | None = None) -> int:
         gb_bytes = max(0.0, self.settings.min_free_space_gb) * 1024**3
         pct = max(0.0, self.settings.min_free_space_percent) / 100.0
@@ -161,6 +167,7 @@ class RetentionManager:
                 self.record_retention_enabled
                 or self.event_retention_enabled
                 or self.export_retention_enabled
+                or self.audit_log_retention_enabled
                 or target > 0
             ),
             "retention_last_run_ms": int(self.last_run_ms or 0),
@@ -168,6 +175,8 @@ class RetentionManager:
             "retention_last_deleted_segments": int(self.last_deleted.get("segments", 0)),
             "retention_last_deleted_events": int(self.last_deleted.get("events", 0)),
             "retention_last_deleted_exports": int(self.last_deleted.get("exports", 0)),
+            "retention_last_deleted_audit_logs": int(self.last_deleted.get("audit_logs", 0)),
+            "retention_last_deleted_sessions": int(self.last_deleted.get("sessions", 0)),
             "retention_watermark_freed_bytes": int(self.last_watermark_freed_bytes),
         }
 
@@ -183,6 +192,8 @@ class RetentionManager:
                 "temp_files": 0,
                 "bytes_freed": 0,
                 "watermark_freed_bytes": 0,
+                "audit_logs": 0,
+                "sessions": 0,
                 "errors": 0,
             }
             errors: list[str] = []
@@ -203,6 +214,12 @@ class RetentionManager:
                     protected_paths, protected_ranges, started, result, errors
                 )
                 self._cleanup_temp_files(started, result, errors)
+                self._cleanup_expired_sessions(started, result, errors)
+                if self.audit_log_retention_enabled:
+                    cutoff = started - int(
+                        self.settings.audit_log_retention_days * 86400 * 1000
+                    )
+                    self._cleanup_audit_logs(cutoff, result, errors)
             except Exception as exc:
                 errors.append(str(exc))
                 LOGGER.exception("retention cleanup failed")
@@ -214,6 +231,8 @@ class RetentionManager:
                 "exports": result["exports"],
                 "temp_files": result["temp_files"],
                 "bytes_freed": result["bytes_freed"],
+                "audit_logs": result["audit_logs"],
+                "sessions": result["sessions"],
             }
             self.last_watermark_freed_bytes = result["watermark_freed_bytes"]
             self.last_error = (
@@ -229,16 +248,21 @@ class RetentionManager:
                     "exports",
                     "temp_files",
                     "watermark_freed_bytes",
+                    "audit_logs",
+                    "sessions",
                 )
             ):
                 LOGGER.info(
-                    "retention run: segments=%s events=%s exports=%s temp=%s bytes=%s watermark_bytes=%s",
+                    "retention run: segments=%s events=%s exports=%s temp=%s bytes=%s "
+                    "watermark_bytes=%s audit_logs=%s sessions=%s",
                     result["segments"],
                     result["events"],
                     result["exports"],
                     result["temp_files"],
                     result["bytes_freed"],
                     result["watermark_freed_bytes"],
+                    result["audit_logs"],
+                    result["sessions"],
                 )
             return result
 
@@ -661,6 +685,27 @@ class RetentionManager:
                 self._delete_event_row(row, result, errors, watermark=True)
                 if not _refresh_or_stop():
                     break
+
+    # ---- auth sessions / audit logs -----------------------------------
+
+    def _cleanup_expired_sessions(
+        self, now: int, result: dict[str, Any], errors: list[str]
+    ) -> None:
+        """Expired auth sessions are always pruned (cheap, bounded table)."""
+        try:
+            result["sessions"] = self.db.delete_expired_sessions(now)
+        except Exception as exc:
+            errors.append(f"cleanup expired sessions: {exc}")
+            LOGGER.exception("could not delete expired auth sessions")
+
+    def _cleanup_audit_logs(
+        self, cutoff_ms: int, result: dict[str, Any], errors: list[str]
+    ) -> None:
+        try:
+            result["audit_logs"] = self.db.delete_audit_logs_older_than(cutoff_ms)
+        except Exception as exc:
+            errors.append(f"cleanup old audit logs: {exc}")
+            LOGGER.exception("could not delete old audit logs")
 
     # ---- stale temp files ---------------------------------------------
 

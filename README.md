@@ -63,6 +63,7 @@
 cp .env.example .env
 # 编辑 .env：填写 RTSP_URL（recorder 主码流）、LIVE_RTSP_URL（web 实时预览，建议子码流）、
 # DATA_HOST_PATH、API_TOKEN 等；保留策略默认是推荐值，不想自动清理请显式设为 0（见“升级注意”）。
+# 通过 HTTPS 反向代理访问时设置 AUTH_COOKIE_SECURE=true；首次打开网页会要求创建第一个用户。
 # 镜像由 GitHub Actions 构建并推送到 GHCR；包为私有的话先执行：docker login ghcr.io
 docker compose pull
 docker compose up -d
@@ -73,10 +74,13 @@ docker compose up -d
 打开：
 
 ```text
-http://NAS-IP:8080          # 网页
-http://NAS-IP:8080/docs     # API 文档
-http://NAS-IP:8080/api/health  # 健康与录像状态
+http://NAS-IP:8080          # 网页（未登录/首次使用会跳转到 /login）
+http://NAS-IP:8080/login    # 登录 / 首次创建用户
+http://NAS-IP:8080/docs     # API 文档（需要登录）
+http://NAS-IP:8080/api/health  # 健康与录像状态（保持公开，供健康检查使用）
 ```
+
+首次打开网页且 `users` 表为空时，会要求创建第一个用户；之后所有页面（含 `/docs`）和 API（除 `/api/health`、带 `API_TOKEN` 的 `POST /api/events` 等公开项）都需要登录。所有已登录用户权限相同（见“登录认证、会话与行为审计”与“安全与访问控制”）。
 
 查看容器与健康状态：
 
@@ -448,9 +452,8 @@ Content-Type: application/json
 API Token：
 
 - `.env` 里设置 `API_TOKEN` 后，`POST /api/events` 需要 `Authorization: Bearer ...`；
-- 未设置时事件提交接口不鉴权，仅适合完全可信的局域网环境；
-- Web 页面本身没有登录鉴权；
-- API Token 只用于事件提交，不会传给 recorder 容器；RTSP 凭据只传给 recorder，不会传给 web 容器。
+- `POST /api/events` 不要求浏览器登录会话；未设置 `API_TOKEN` 时该接口不鉴权，请仅在可信局域网使用或始终配置 `API_TOKEN`；
+- Web 页面与其它 API 由登录会话保护（见“登录认证、会话与行为审计”）；API Token 只用于事件提交，不会传给 recorder 容器；RTSP 凭据只传给 recorder，不会传给 web 容器。
 
 外部检测设备可直接使用 `scripts/post_event.py` 作为发送示例（支持 `--caption-json`、`--prompt-version`；未提供的字段不会发送，因此可用来做局部更新）：
 
@@ -643,6 +646,11 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 | `DATA_HOST_PATH` | `./data` | Compose 中 NAS 主机目录 |
 | `WEB_PORT` | `8080` | 主机暴露端口（容器内固定 8080） |
 | `API_TOKEN` | 空 | `POST /api/events` 的 Bearer Token；仅传给 web/all |
+| `AUTH_SESSION_TTL_SECONDS` | `604800` | 登录会话有效期（秒，300–2592000，默认 7 天）；仅 web/all |
+| `AUTH_COOKIE_SECURE` | `false` | 会话 cookie 的 `Secure` 属性；HTTPS 反向代理后应设为 `true`；仅 web/all |
+| `AUTH_MAX_FAILED_ATTEMPTS` | `10` | 同一客户端 IP + 用户名在锁定窗口内允许的最大失败次数（1–100） |
+| `AUTH_LOCKOUT_SECONDS` | `900` | 登录失败锁定窗口（秒，0–86400；`0` 关闭锁定） |
+| `AUDIT_LOG_RETENTION_DAYS` | `0` | 行为审计日志保留天数；`0` 不自动删除（`>0` 时由保留任务清理） |
 | `SEGMENT_SECONDS` | `300` | 录像分片秒数（旧版 3600） |
 | `SEGMENT_AT_CLOCKTIME` | `false` | 按整点/整分切分 |
 | `RTSP_TIMEOUT_US` | `15000000` | RTSP socket 超时（微秒） |
@@ -718,12 +726,30 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 - 建议为录像使用独立 ZFS Dataset，配置配额与快照策略，并将保留策略与快照保留周期对齐；
 - 正式上线前建议完成至少一次 24 小时连续录像、断流恢复、强制断电/重启、事件积压和磁盘水位测试。
 
+## 登录认证、会话与行为审计
+
+- 除登录页、静态资源、`GET /api/health` 和带 `API_TOKEN` 的 `POST /api/events` 外，所有 Web 页面与 API 都要求有效会话；未登录访问页面会 302 到 `/login`，访问 API 返回 401。`/docs`、`/openapi.json`、`/redoc`、`/hls/*`、`/live/*` 同样受保护。
+- 所有需要会话的响应（页面、API、媒体 200/206、缩略图、HLS/直播分片、事件片段、导出下载、重定向和错误）统一带 `Cache-Control: private, no-store`（并带 `Pragma: no-cache`、`Expires: 0`）；`/api/auth/status`、`/api/health`、`/login`、登录/设置/登出响应也禁止缓存；公开静态 CSS/JS/HLS 资源可继续缓存。主 SPA 模板位于 `app/templates/index.html`，不在公开 `static/` 目录，匿名访问 `/static/index.html` 不会得到模板。
+- 首次部署且 `users` 表为空时，打开 `/login` 会要求创建第一个用户（`POST /api/setup`）；之后由任意已登录用户创建/删除用户或重置密码。所有登录用户权限相同：都能使用全部功能、管理用户、查看行为日志，暂不做角色/权限区分。首次 setup 的用户创建、首会话插入和 last_login 更新在同一个 SQLite 写事务内完成，失败会整体回滚，并发 setup 只可能成功一个。用户名 `anonymous`、`api-token`（大小写不敏感）保留给审计标识，不能用于创建账号；若数据库中已存在同名账号，其登录和已有会话会被拒绝。
+- 浏览器只保存会话令牌（`tpl_session` cookie）：`HttpOnly`、`SameSite=Lax`、`Path=/`、`Max-Age=AUTH_SESSION_TTL_SECONDS`；`AUTH_COOKIE_SECURE=true` 时额外带 `Secure`。数据库 `auth_sessions` 只存令牌的 SHA-256 哈希。退出登录、会话过期、修改/重置密码、删除用户后，相应会话立即失效；修改自己的密码只保留当前会话。密码修改与“撤销其他会话”在同一 SQLite 写事务内提交；登录在插入会话前会再次确认刚验证的密码哈希未变化；重置他人密码、删除用户同样在事务内撤销会话。`POST /api/users/{id}/password` 拒绝当前用户（请用 `/api/me/password` 并校验当前密码）。
+- 密码只存 PBKDF2-HMAC-SHA256 哈希（随机盐、210000 次迭代、常量时间比较），登录/用户 API 不返回哈希；登录失败按“客户端 IP + 用户名”做内存限流（`AUTH_MAX_FAILED_ATTEMPTS`/`AUTH_LOCKOUT_SECONDS`），超限返回 429。每次登录先原子预占尝试额度，避免并发请求绕过预检查；被阻止（429）的审计按 60 秒时间桶聚合（首条立即写入、计数在桶滚动/进程退出时更新），不会每个 429 都写库。未知用户与错误密码返回同一 401 文案，未知用户也会执行一次等成本校验，避免明显的用户枚举。
+- 修改状态的请求（`POST`/`PUT`/`PATCH`/`DELETE`）除 `POST /api/events` 外都必须携带 `X-Requested-With: XMLHttpRequest`，否则返回 403；登录、首次设置、退出也适用。前端脚本已自带该头；直接调用 API 时请加上，应用不开放 CORS。
+- 行为审计写入 SQLite `audit_logs`：`auth.setup`、`auth.login.success`、`auth.login.failure`、`auth.login.blocked`、`auth.logout`、`user.create`、`user.delete`、`user.password.change`、`user.password.reset`、`rescan`、`play.start`、`play.stop`、`live.start`、`live.stop`、`export.create`、`export.download`、`event.ingest`、`event.list`、`event.view`、`event.clip`、`segment.list`。其中 `event.list` / `segment.list` 只在列表请求带查询参数 `audit=1`（用户主动打开或刷新列表）时记录；前端每 15 秒的 quiet 轮询不带该参数，不产生日志。不会记录 `/api/health`、`/api/info`、`/api/status`、`/api/live` 状态轮询、`/api/exports` 列表轮询、不带 `audit=1` 的 `/api/events` / `/api/segments` 列表轮询、缩略图、HLS/直播分片、`/api/audit-logs` 查看、`/api/users` 列表、`/api/me`、静态资源和文档请求；不记录密码、Token、Cookie、RTSP URL、完整 caption、原始 User-Agent（只存哈希）或 `event.ingest` 的外部自由文本 `source`/`external_id`（只保留内部事件 ID、camera_id、created/revision）。登录失败的 target 只保留合法且非保留的用户名，否则记 `invalid`；读取类审计的 detail 记录实际 HTTP 状态码。
+- 审计边界：成功的高价值业务动作记录；安全相关拒绝（重复用户名、删除自己/最后用户、本人重置、错误当前密码、设备 Bearer 失败）记录 `success=false` 及固定原因类别；未纳入审计动作表的普通业务/校验异常（媒体缺失、区间错误等）不逐条记录。已纳入读取动作表的事件查看/clip/导出下载等即使失败也记录，并在 detail 中带实际状态码和 `success`。审计写入是 best-effort：使用约 1 秒的短数据库 busy timeout，失败只写 Python 日志并累计到 `/api/health` 的 `audit_write_failures`，不影响业务响应。
+- `GET /api/audit-logs` 支持 `limit`（默认 50、最大 200）、`offset`、`action`、`actor`、`since`、`until` 筛选；所有登录用户可查看“行为日志”页。日志查看本身不写日志。`AUDIT_LOG_RETENTION_DAYS > 0` 时由保留任务按天清理；过期会话也会在保留任务中清理。
+- 登录失败限流计数保存在 Web 进程内存中（重启清零，当前只支持单个 Web 容器，不跨实例共享）。应用按直接连接的客户端地址计数；如果部署在反向代理后，代理需要自行做额外限流/访问控制，否则所有客户端可能共用一个 IP。
+- 没有自助找回密码/邮件重置功能：多用户时可由其他已登录用户重置；只有一个用户且忘记密码时，需要运维在数据库层面处理（见“限制与已知未验证项”）。审计日志存于 SQLite，未做防篡改或异地备份。
+
 ## 安全与访问控制
 
-- `API_TOKEN` 仅用于 `POST /api/events`；未设置时事件接口不鉴权。Web 页面、播放、导出接口没有登录鉴权，按设计仅用于可信局域网；
-- 不要把 `8080` 直接暴露到公网；如需远程访问，请在前方增加统一身份认证/反向代理与访问控制；
-- RTSP 密码、API Token 不写入代码、文档或日志；recorder 日志与 `last_error` 会脱敏 RTSP URL；健康检查脚本不输出 `last_error` 或 RTSP URL；
-- `.env` 已被 `.gitignore` 忽略；不要提交真实 `.env`。`.env.example` 中只有占位符，请勿填入真实凭据。
+- 所有 Web 页面/API 默认要求登录；登录/会话机制见上一节。**所有已登录用户权限相同**，都可管理用户、重置他人密码、查看行为日志；请只给可信人员账号，暂不支持角色/权限细分。
+- 需要会话/认证交互的响应带 `Cache-Control: private, no-store`；请在反向代理/CDN 层不要覆盖或共享缓存这些响应（公开静态 CSS/JS/HLS 资源可另行缓存）。不要把 `8080` 直接暴露到公网；如需远程访问，请在前方增加 HTTPS 反向代理、统一身份认证/访问控制和额外的登录限流，并在 `.env` 设置 `AUTH_COOKIE_SECURE=true`。`AUTH_COOKIE_SECURE` 为 `false` 时，会话 cookie 可能经明文 HTTP 传输。
+- 首次 `setup`（`users` 表为空时）无需登录即可创建第一个用户；请在部署完成后尽快打开页面完成初始化，或在初始化前用防火墙/反向代理限制访问来源。
+- `API_TOKEN` 仅用于 `POST /api/events`，不用于 Web 登录；未设置时该事件接口不鉴权。`/api/info` 只报告是否已配置 Token，不返回 Token 本身。`API_TOKEN`、会话 Cookie 和 RTSP 密码不应写入 URL、日志或文档。
+- 密码使用 PBKDF2-HMAC-SHA256（随机盐、210000 次迭代）；会话令牌在数据库中只保存 SHA-256 哈希。不要把数据库文件或 `.env` 交给不可信的人。
+- RTSP 密码、API Token 不写入代码、文档或日志；recorder 日志与 `last_error` 会脱敏 RTSP URL；健康检查脚本不输出 `last_error` 或 RTSP URL。行为日志不记录密码、Token、Cookie、RTSP URL、完整 caption 或会话令牌。
+- `.env` 已被 `.gitignore` 忽略；不要提交真实 `.env`。`.env.example` 中只有占位符，请勿填入真实凭据。认证/账号等接口的 FastAPI 校验错误只返回 `loc`/`msg`/`type`，不回显提交的 `input`；`AUDIT_LOG_RETENTION_DAYS` 等浮点配置遇到 NaN/Inf 会回退到安全默认值。
+- 行为审计查看需要登录，但暂不做角色限制；日志保存在 SQLite 中，拥有文件写权限的人可修改。生产环境请通过文件权限/备份/外部日志收集保护数据目录。
 
 ## 限制与已知未验证项
 
@@ -734,7 +760,11 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 - 实时预览依赖浏览器 HLS 与 H.264 转码；`LIVE_TRANSCODE=false` 时浏览器需要能解码源码流（例如 HEVC）；
 - 分片缩略图是首次访问时按需用 FFmpeg 抽帧生成的，4K 分片可能需要短暂等待；生成结果缓存后返回；
 - 不包含人物检测（YOLO）和 VLM 调用；caption API 是外部服务，由外部设备调用；本镜像只接收已生成的转述结果；
-- Web 页面没有登录鉴权（仅适合可信局域网）；
+- 登录用户没有角色/权限区分：任意已登录用户都可以管理用户、重置密码、查看行为日志；不适合需要按人员隔离审计日志或操作权限的场景；
+- 登录失败限流是单 Web 进程内存计数，进程重启后清零，也不跨容器/实例共享；按直接客户端 IP + 用户名计数，反向代理后可能所有用户共用代理 IP；
+- 首次 setup 在 `users` 为空时公开，请部署后立即创建第一个用户；没有邮件/自助找回密码功能，只有单个用户且忘记密码时需要运维在数据库层面处理；
+- 审计日志只保存在本地 SQLite，没有防篡改、异地备份或外部转发；日志查看本身不记录；
+- 登录会话存放在 `auth_sessions` 表（SQLite），不是无状态 JWT；多 Web 实例部署需要共享同一数据库时方可共享会话，但目前 Compose 只运行一个 web 服务；
 - 默认使用 HLS，不使用 MPD/DASH；
 - 没有硬件转码（仅 libx264 软件编码）；
 - 原码流（copy）HLS 在带 HEVC B 帧的流上可能因重排序延迟产生时间偏移；当前 TP-Link 主码流为 HEVC Main、`has_b_frames=0`、PTS==DTS，不触发。更换为带 B 帧的码流且时间对齐敏感时请使用转码模式（转码播放/精确导出）并重新验证；

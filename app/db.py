@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+import json
 import sqlite3
 import uuid
 from pathlib import Path
@@ -81,6 +83,37 @@ CREATE TABLE IF NOT EXISTS export_jobs (
     actual_start_ms INTEGER,
     actual_end_ms INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    last_login_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    last_seen_ms INTEGER,
+    ip TEXT,
+    user_agent TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    actor TEXT,
+    action TEXT NOT NULL,
+    target TEXT,
+    detail TEXT,
+    ip TEXT,
+    user_agent TEXT,
+    success INTEGER NOT NULL DEFAULT 1
+);
 """
 
 # Indexes are created after column migrations so that an existing baseline
@@ -108,6 +141,18 @@ CREATE INDEX IF NOT EXISTS idx_export_jobs_status
     ON export_jobs(status, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_export_jobs_created
     ON export_jobs(created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
+    ON auth_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires
+    ON auth_sessions(expires_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
+    ON audit_logs(ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action_ts
+    ON audit_logs(action, ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_ts
+    ON audit_logs(actor, ts_ms DESC);
 """
 
 # Columns added after the baseline schema. Database.init() ALTERs existing
@@ -133,15 +178,21 @@ MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
 
 SEGMENT_STATUSES = ("available", "missing", "corrupted")
 
+# Best-effort audit writes must never hold a request for the normal 30-second
+# database lock timeout.  A short busy window is enough to ride out a brief
+# contention spike; beyond that the write is dropped and counted/logged.
+AUDIT_BUSY_TIMEOUT_MS = 1000
+
 
 class Database:
     def __init__(self, path: str | Path):
         self.path = str(path)
 
-    def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=30)
+    def connect(self, busy_timeout_ms: int = 30_000) -> sqlite3.Connection:
+        timeout_ms = max(1, int(busy_timeout_ms))
+        conn = sqlite3.connect(self.path, timeout=timeout_ms / 1000)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
@@ -1419,5 +1470,740 @@ class Database:
                 "UPDATE export_jobs SET status = 'queued', started_at_ms = NULL WHERE status = 'running'"
             )
             conn.commit()
+        finally:
+            conn.close()
+
+    # ---- users / auth sessions / audit logs ---------------------------
+
+    @staticmethod
+    def _user_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        data = dict(row)
+        return {
+            "id": int(data["id"]),
+            "username": data["username"],
+            "created_at_ms": data["created_at_ms"],
+            "last_login_ms": data.get("last_login_ms"),
+        }
+
+    def count_users(self) -> int:
+        conn = self.connect()
+        try:
+            row = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+            return int(row["n"]) if row else 0
+        finally:
+            conn.close()
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        """Full row (including the password hash) for authentication.
+
+        ``users.username`` is COLLATE NOCASE, so the lookup is case-insensitive.
+        """
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (str(username),)
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def get_user(self, user_id: int) -> dict[str, Any] | None:
+        """Full user row; API callers must only expose whitelisted fields."""
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def list_users(self) -> list[dict[str, Any]]:
+        """Public user fields only (never the password hash), oldest first."""
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, username, created_at_ms, last_login_ms FROM users ORDER BY id ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def _insert_user_locked(self, conn: sqlite3.Connection, username: str, password_hash: str, stamp: int) -> int:
+        conn.execute(
+            """
+            INSERT INTO users (username, password_hash, created_at_ms, updated_at_ms, last_login_ms)
+            VALUES (?, ?, ?, ?, NULL)
+            """,
+            (username, password_hash, stamp, stamp),
+        )
+        return int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
+
+    def create_user(
+        self,
+        username: str,
+        password_hash: str,
+        *,
+        now_ms_value: int | None = None,
+    ) -> dict[str, Any]:
+        """Create a user.  Duplicate usernames surface as IntegrityError."""
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        try:
+            user_id = self._insert_user_locked(conn, str(username), str(password_hash), stamp)
+            conn.commit()
+            return {
+                "id": user_id,
+                "username": str(username),
+                "created_at_ms": stamp,
+                "last_login_ms": None,
+            }
+        finally:
+            conn.close()
+
+    def create_first_user(
+        self,
+        username: str,
+        password_hash: str,
+        *,
+        now_ms_value: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Create the first user atomically; return None if any user exists.
+
+        Uses ``BEGIN IMMEDIATE`` so concurrent first-run setup requests
+        serialise and exactly one of them can insert.
+        """
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+            if row is not None and int(row["n"]) > 0:
+                conn.execute("ROLLBACK")
+                return None
+            user_id = self._insert_user_locked(conn, str(username), str(password_hash), stamp)
+            conn.execute("COMMIT")
+            return {
+                "id": user_id,
+                "username": str(username),
+                "created_at_ms": stamp,
+                "last_login_ms": None,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def create_first_user_and_session(
+        self,
+        username: str,
+        password_hash: str,
+        *,
+        token_hash: str,
+        expires_at_ms: int,
+        created_at_ms: int | None = None,
+        ip: str | None = None,
+        user_agent: str | None = None,
+        now_ms_value: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Create the first user and their first session in ONE transaction.
+
+        The initial user is not visible to other logins until the session row
+        (and last-login stamp) are also committed.  Therefore no concurrent
+        password change/reset can revoke the session before it exists yet
+        leave setup able to insert it afterwards: both live in the same
+        ``BEGIN IMMEDIATE`` transaction.  Any failure (e.g. session insert)
+        rolls the user insert back too.  Returns None if a user already exists.
+        """
+        stamp = int(
+            now_ms_value
+            if now_ms_value is not None
+            else (created_at_ms if created_at_ms is not None else now_ms())
+        )
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+            if row is not None and int(row["n"]) > 0:
+                conn.execute("ROLLBACK")
+                return None
+            user_id = self._insert_user_locked(conn, str(username), str(password_hash), stamp)
+            conn.execute(
+                "UPDATE users SET last_login_ms = ?, updated_at_ms = ? WHERE id = ?",
+                (stamp, stamp, user_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (
+                    token_hash, user_id, created_at_ms, expires_at_ms,
+                    last_seen_ms, ip, user_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(token_hash),
+                    int(user_id),
+                    stamp,
+                    int(expires_at_ms),
+                    stamp,
+                    ip,
+                    user_agent,
+                ),
+            )
+            conn.execute("COMMIT")
+            return {
+                "id": user_id,
+                "username": str(username),
+                "created_at_ms": stamp,
+                "last_login_ms": stamp,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def update_user_password(
+        self,
+        user_id: int,
+        password_hash: str,
+        *,
+        now_ms_value: int | None = None,
+    ) -> bool:
+        """Low-level standalone password update (no session revocation).
+
+        Security-sensitive callers must use the atomic
+        ``change_user_password`` / ``reset_user_password`` methods instead.
+        """
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        try:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?",
+                (str(password_hash), stamp, int(user_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def update_user_last_login(self, user_id: int, *, now_ms_value: int | None = None) -> bool:
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        try:
+            cur = conn.execute(
+                "UPDATE users SET last_login_ms = ?, updated_at_ms = ? WHERE id = ?",
+                (stamp, stamp, int(user_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _password_matches(current: Any, expected: Any) -> bool:
+        if current is None or expected is None:
+            return False
+        return hmac.compare_digest(
+            str(current).encode("utf-8", "replace"),
+            str(expected).encode("utf-8", "replace"),
+        )
+
+    def change_user_password(
+        self,
+        user_id: int,
+        new_password_hash: str,
+        *,
+        expected_password_hash: str,
+        keep_token_hash: str | None = None,
+        now_ms_value: int | None = None,
+    ) -> bool:
+        """Atomically compare-and-swap a password and revoke other sessions.
+
+        The caller has just verified ``expected_password_hash``.  If a
+        concurrent reset/change replaced it (or the user disappeared), this
+        returns False without changing anything.  Keeping the current session
+        is done in the same ``BEGIN IMMEDIATE`` transaction as the password
+        update, so a partial commit can never leave old sessions alive.
+        """
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT password_hash FROM users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            if row is None or not self._password_matches(
+                row["password_hash"], expected_password_hash
+            ):
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?",
+                (str(new_password_hash), stamp, int(user_id)),
+            )
+            if keep_token_hash is None:
+                conn.execute(
+                    "DELETE FROM auth_sessions WHERE user_id = ?", (int(user_id),)
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?",
+                    (int(user_id), str(keep_token_hash)),
+                )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def reset_user_password(
+        self,
+        user_id: int,
+        new_password_hash: str,
+        *,
+        now_ms_value: int | None = None,
+    ) -> bool:
+        """Atomically replace a user's password and revoke ALL their sessions."""
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id FROM users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?",
+                (str(new_password_hash), stamp, int(user_id)),
+            )
+            conn.execute(
+                "DELETE FROM auth_sessions WHERE user_id = ?", (int(user_id),)
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def delete_user(self, user_id: int) -> bool:
+        """Delete a user and all of their sessions atomically."""
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT id FROM users WHERE id = ?", (int(user_id),)
+            ).fetchone()
+            if current is None:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (int(user_id),))
+            conn.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def delete_user_guarded(self, user_id: int, actor_user_id: int) -> str:
+        """Delete another user while guaranteeing at least one user remains.
+
+        Returns ``"deleted"``, ``"self"``, ``"not_found"`` or ``"last"``.  The
+        check and delete run in one ``BEGIN IMMEDIATE`` transaction so two
+        simultaneous deletions of each other cannot remove the last user.
+        """
+        target_id = int(user_id)
+        actor_id = int(actor_user_id)
+        if target_id == actor_id:
+            return "self"
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                "SELECT id FROM users WHERE id = ?", (target_id,)
+            ).fetchone()
+            if target is None:
+                conn.execute("ROLLBACK")
+                return "not_found"
+            count_row = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+            if count_row is None or int(count_row["n"]) <= 1:
+                conn.execute("ROLLBACK")
+                return "last"
+            conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (target_id,))
+            conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
+            conn.execute("COMMIT")
+            return "deleted"
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def create_session(
+        self,
+        token_hash: str,
+        user_id: int,
+        expires_at_ms: int,
+        *,
+        created_at_ms: int | None = None,
+        ip: str | None = None,
+        user_agent: str | None = None,
+    ) -> None:
+        stamp = int(created_at_ms if created_at_ms is not None else now_ms())
+        conn = self.connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (
+                    token_hash, user_id, created_at_ms, expires_at_ms,
+                    last_seen_ms, ip, user_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(token_hash),
+                    int(user_id),
+                    stamp,
+                    int(expires_at_ms),
+                    stamp,
+                    ip,
+                    user_agent,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def create_session_for_password(
+        self,
+        token_hash: str,
+        user_id: int,
+        expires_at_ms: int,
+        *,
+        expected_password_hash: str,
+        created_at_ms: int | None = None,
+        ip: str | None = None,
+        user_agent: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Create a session only if the verified password version still holds.
+
+        The login flow verifies a password hash read earlier.  Between that
+        verification and session insertion, a reset/change could commit.  The
+        read-check-insert (and last-login update) below all run under one
+        ``BEGIN IMMEDIATE`` transaction: a stale login can never create a
+        session that a concurrent password revocation should have removed.
+        Returns the updated public user row, or None when the credential
+        version changed (or the user disappeared).
+        """
+        stamp = int(created_at_ms if created_at_ms is not None else now_ms())
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT id, username, password_hash, created_at_ms, last_login_ms
+                FROM users WHERE id = ?
+                """,
+                (int(user_id),),
+            ).fetchone()
+            if row is None or not self._password_matches(
+                row["password_hash"], expected_password_hash
+            ):
+                conn.execute("ROLLBACK")
+                return None
+            conn.execute(
+                "UPDATE users SET last_login_ms = ?, updated_at_ms = ? WHERE id = ?",
+                (stamp, stamp, int(user_id)),
+            )
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (
+                    token_hash, user_id, created_at_ms, expires_at_ms,
+                    last_seen_ms, ip, user_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(token_hash),
+                    int(user_id),
+                    stamp,
+                    int(expires_at_ms),
+                    stamp,
+                    ip,
+                    user_agent,
+                ),
+            )
+            conn.execute("COMMIT")
+            return {
+                "id": int(row["id"]),
+                "username": row["username"],
+                "created_at_ms": row["created_at_ms"],
+                "last_login_ms": stamp,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def get_session(
+        self, token_hash: str, *, now_ms_value: int | None = None
+    ) -> dict[str, Any] | None:
+        """Resolve a session hash to session fields plus the current username.
+
+        Expired rows are deleted and treated as absent.  Only the SHA-256
+        digest of a token is stored, so a database copy cannot be replayed as
+        a live cookie.
+        """
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT s.token_hash, s.user_id, s.created_at_ms, s.expires_at_ms,
+                       s.last_seen_ms, s.ip, s.user_agent,
+                       u.username, u.created_at_ms AS user_created_at_ms,
+                       u.last_login_ms AS user_last_login_ms,
+                       u.updated_at_ms AS user_updated_at_ms
+                FROM auth_sessions AS s
+                JOIN users AS u ON u.id = s.user_id
+                WHERE s.token_hash = ?
+                """,
+                (str(token_hash),),
+            ).fetchone()
+            if row is None:
+                return None
+            if int(row["expires_at_ms"]) <= stamp:
+                conn.execute(
+                    "DELETE FROM auth_sessions WHERE token_hash = ?", (str(token_hash),)
+                )
+                conn.commit()
+                return None
+            return dict(row)
+        finally:
+            conn.close()
+
+    def delete_session(self, token_hash: str) -> bool:
+        conn = self.connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM auth_sessions WHERE token_hash = ?", (str(token_hash),)
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def delete_user_sessions(self, user_id: int, keep_token_hash: str | None = None) -> int:
+        """Low-level session revocation independent of a password update.
+
+        Security-sensitive password flows revoke sessions inside their own
+        transaction; this helper remains for compatibility/tests.
+        """
+        conn = self.connect()
+        try:
+            if keep_token_hash is None:
+                cur = conn.execute(
+                    "DELETE FROM auth_sessions WHERE user_id = ?", (int(user_id),)
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?",
+                    (int(user_id), str(keep_token_hash)),
+                )
+            conn.commit()
+            return int(cur.rowcount)
+        finally:
+            conn.close()
+
+    def delete_expired_sessions(self, now_ms_value: int | None = None) -> int:
+        stamp = int(now_ms_value if now_ms_value is not None else now_ms())
+        conn = self.connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM auth_sessions WHERE expires_at_ms <= ?", (stamp,)
+            )
+            conn.commit()
+            return int(cur.rowcount)
+        finally:
+            conn.close()
+
+    # ---- audit logs ---------------------------------------------------
+
+    @staticmethod
+    def _audit_detail_text(detail: Any) -> str | None:
+        if detail is None:
+            return None
+        if isinstance(detail, str):
+            return detail
+        try:
+            return json.dumps(detail, ensure_ascii=False, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):
+            return json.dumps({"unserializable": True})
+
+    def insert_audit_log(
+        self,
+        *,
+        action: str,
+        actor: str | None = None,
+        target: str | None = None,
+        detail: Any = None,
+        ip: str | None = None,
+        user_agent: str | None = None,
+        success: bool = True,
+        ts_ms: int | None = None,
+    ) -> int:
+        stamp = int(ts_ms if ts_ms is not None else now_ms())
+        # Auditing is best-effort: a short lock wait keeps a busy/locked
+        # database from holding a request for the regular 30 seconds.
+        conn = self.connect(busy_timeout_ms=AUDIT_BUSY_TIMEOUT_MS)
+        try:
+            cur = conn.execute(
+                """
+                    INSERT INTO audit_logs (
+                        ts_ms, actor, action, target, detail, ip, user_agent, success
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                (
+                    stamp,
+                    actor,
+                    str(action),
+                    target,
+                    self._audit_detail_text(detail),
+                    ip,
+                    user_agent,
+                    1 if success else 0,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def update_audit_log_detail(self, audit_id: int, detail: Any) -> bool:
+        """Update the detail of one existing audit row (e.g. aggregate count).
+
+        Uses the same best-effort/best-latency settings as insert.  Callers
+        must treat failure as a dropped audit update, not as a request error.
+        """
+        conn = self.connect(busy_timeout_ms=AUDIT_BUSY_TIMEOUT_MS)
+        try:
+            cur = conn.execute(
+                "UPDATE audit_logs SET detail = ? WHERE id = ?",
+                (self._audit_detail_text(detail), int(audit_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _audit_filters(
+        *,
+        action: str | None = None,
+        actor: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if action is not None:
+            clauses.append("action = ?")
+            params.append(str(action))
+        if actor is not None:
+            clauses.append("actor = ?")
+            params.append(str(actor))
+        if since_ms is not None:
+            clauses.append("ts_ms >= ?")
+            params.append(int(since_ms))
+        if until_ms is not None:
+            clauses.append("ts_ms <= ?")
+            params.append(int(until_ms))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    def list_audit_logs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        action: str | None = None,
+        actor: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        where, params = self._audit_filters(
+            action=action, actor=actor, since_ms=since_ms, until_ms=until_ms
+        )
+        sql = (
+            "SELECT id, ts_ms, actor, action, target, detail, ip, user_agent, success "
+            "FROM audit_logs"
+            f"{where} ORDER BY ts_ms DESC, id DESC LIMIT ? OFFSET ?"
+        )
+        conn = self.connect()
+        try:
+            rows = conn.execute(sql, [*params, int(limit), int(offset)]).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def count_audit_logs(
+        self,
+        *,
+        action: str | None = None,
+        actor: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+    ) -> int:
+        where, params = self._audit_filters(
+            action=action, actor=actor, since_ms=since_ms, until_ms=until_ms
+        )
+        conn = self.connect()
+        try:
+            row = conn.execute(f"SELECT COUNT(*) AS n FROM audit_logs{where}", params).fetchone()
+            return int(row["n"]) if row else 0
+        finally:
+            conn.close()
+
+    def delete_audit_logs_older_than(self, cutoff_ms: int) -> int:
+        conn = self.connect()
+        try:
+            cur = conn.execute("DELETE FROM audit_logs WHERE ts_ms < ?", (int(cutoff_ms),))
+            conn.commit()
+            return int(cur.rowcount)
         finally:
             conn.close()

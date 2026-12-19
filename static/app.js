@@ -5,12 +5,14 @@ const $ = (id) => document.getElementById(id);
 const EVENTS_PAGE_SIZE = 24;
 const EXPORTS_PAGE_SIZE = 20;
 const SEGMENTS_PAGE_SIZE = 12;
+const AUDIT_PAGE_SIZE = 50;
 const EXPORTS_LEGACY_LIMIT = 50;
 const EVENTS_REFRESH_MS = 15000;
 const SEGMENTS_REFRESH_MS = 15000;
 const EXPORTS_POLL_MS = 1500;
 const HEALTH_POLL_MS = 5000;
 const LIVE_RETRY_MAX_MS = 30000;
+const USERNAME_PATTERN = /^[A-Za-z0-9_.-]{3,32}$/;
 
 const state = {
   info: null,
@@ -50,6 +52,14 @@ const state = {
   healthError: null,
   healthRequestId: 0,
   transcodeTouched: false,
+  me: null,
+  users: [],
+  usersTotal: null,
+  usersRequestId: 0,
+  auditOffset: 0,
+  auditTotal: null,
+  auditRequestId: 0,
+  resetTarget: null,
 };
 
 // ---- formatting helpers -------------------------------------------------
@@ -271,12 +281,48 @@ function showToast(message, error = false) {
   state.toastTimer = setTimeout(() => el.classList.remove('show'), 4200);
 }
 
+function redirectToLogin() {
+  if (window.location.pathname !== '/login') {
+    window.location.replace('/login');
+  }
+}
+
+// Every request from the SPA carries the CSRF marker. authFetch is for the
+// few direct calls that cannot go through api() (playback cleanup with
+// keepalive); it also redirects to /login when the session has expired.
+function authFetch(path, options = {}) {
+  const headers = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(options.headers || {}),
+  };
+  return fetch(path, { ...options, headers }).then((response) => {
+    if (response.status === 401) redirectToLogin();
+    return response;
+  });
+}
+
+function releasePlaybackSession(sessionId, keepalive = false) {
+  if (!sessionId) return;
+  const options = { method: 'DELETE' };
+  if (keepalive) options.keepalive = true;
+  authFetch(`/api/play/${encodeURIComponent(sessionId)}`, options).catch(() => {});
+}
+
 async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
+  const headers = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(options.headers || {}),
+  };
   if (options.body && !(options.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
   }
   const response = await fetch(path, { ...options, headers });
+  if (response.status === 401) {
+    redirectToLogin();
+    const error = new Error('登录已失效，请重新登录');
+    error.status = 401;
+    throw error;
+  }
   const text = await response.text();
   let data = null;
   if (text) {
@@ -291,9 +337,44 @@ async function api(path, options = {}) {
     if (data && data.detail) {
       detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
     }
-    throw new Error(detail);
+    const error = new Error(detail);
+    error.status = response.status;
+    throw error;
   }
   return data;
+}
+
+// ---- session (登录状态) --------------------------------------------------
+
+async function loadMe() {
+  try {
+    const data = await api('/api/me');
+    state.me = data && data.user ? data.user : null;
+  } catch {
+    state.me = null;
+  }
+  const label = $('current-user');
+  if (label) label.textContent = state.me ? state.me.username : '未登录';
+  return state.me;
+}
+
+async function ensureMe() {
+  if (state.me) return state.me;
+  return loadMe();
+}
+
+async function logout() {
+  const button = $('logout-btn');
+  if (button) button.disabled = true;
+  try {
+    await api('/api/logout', { method: 'POST' });
+    window.location.replace('/login');
+  } catch (err) {
+    // A 401 already triggered the redirect inside api().
+    if (err && err.status === 401) return;
+    showToast(`退出登录失败：${err.message}`, true);
+    if (button) button.disabled = false;
+  }
 }
 
 function setPlaceholder(title, detail = '') {
@@ -817,14 +898,27 @@ function updatePager(prefix, options) {
 
 function changePage(kind, delta) {
   const limit =
-    kind === 'events' ? EVENTS_PAGE_SIZE : kind === 'segments' ? SEGMENTS_PAGE_SIZE : EXPORTS_PAGE_SIZE;
+    kind === 'events'
+      ? EVENTS_PAGE_SIZE
+      : kind === 'segments'
+        ? SEGMENTS_PAGE_SIZE
+        : kind === 'audit'
+          ? AUDIT_PAGE_SIZE
+          : EXPORTS_PAGE_SIZE;
   const key =
-    kind === 'events' ? 'eventsOffset' : kind === 'segments' ? 'segmentsOffset' : 'exportsOffset';
+    kind === 'events'
+      ? 'eventsOffset'
+      : kind === 'segments'
+        ? 'segmentsOffset'
+        : kind === 'audit'
+          ? 'auditOffset'
+          : 'exportsOffset';
   const target = Math.max(0, state[key] + delta * limit);
   if (target === state[key]) return;
   state[key] = target;
   if (kind === 'events') loadEvents();
   else if (kind === 'segments') loadSegments();
+  else if (kind === 'audit') loadAuditLogs();
   else loadExports();
 }
 
@@ -1138,9 +1232,12 @@ async function fetchSegments(quiet = false) {
   const offset = state.segmentsOffset;
   const limit = SEGMENTS_PAGE_SIZE;
   const requestId = ++state.segmentsRequestId;
+  // Polls pass quiet=true and must not create audit noise; only user-triggered
+  // loads (quiet=false) carry audit=1 so the backend records segment.list.
+  const audit = quiet === false ? '&audit=1' : '';
   let data;
   try {
-    data = await api(`/api/segments?limit=${limit}&offset=${offset}`);
+    data = await api(`/api/segments?limit=${limit}&offset=${offset}${audit}`);
   } catch (err) {
     if (requestId === state.segmentsRequestId && !quiet) {
       showToast(`读取分片失败：${err.message}`, true);
@@ -1200,10 +1297,7 @@ function stopPlayback(showDefaultPlaceholder = true) {
   state.playbackToken += 1;
   destroyHlsInstance();
   if (state.sessionId) {
-    fetch(`/api/play/${encodeURIComponent(state.sessionId)}`, {
-      method: 'DELETE',
-      keepalive: true,
-    }).catch(() => {});
+    releasePlaybackSession(state.sessionId, true);
     state.sessionId = null;
   }
   state.liveSessionId = null;
@@ -1428,10 +1522,7 @@ async function playRange() {
       // The user switched to live/another playback while this session was
       // being generated. Release the orphan server session.
       if (response && response.session_id) {
-        fetch(`/api/play/${encodeURIComponent(response.session_id)}`, {
-          method: 'DELETE',
-          keepalive: true,
-        }).catch(() => {});
+        releasePlaybackSession(response.session_id, true);
       }
       return;
     }
@@ -1511,9 +1602,12 @@ async function loadEvents(quiet = false) {
   const offset = state.eventsOffset;
   const limit = EVENTS_PAGE_SIZE;
   const requestId = ++state.eventsRequestId;
+  // Polls pass quiet=true and must not create audit noise; only user-triggered
+  // loads (quiet=false) carry audit=1 so the backend records event.list.
+  const audit = quiet === false ? '&audit=1' : '';
   let data;
   try {
-    data = await api(`/api/events?limit=${limit}&offset=${offset}&q=${encodeURIComponent(q)}`);
+    data = await api(`/api/events?limit=${limit}&offset=${offset}&q=${encodeURIComponent(q)}${audit}`);
   } catch (err) {
     if (requestId === state.eventsRequestId && !quiet) {
       showToast(`读取事件失败：${err.message}`, true);
@@ -1728,6 +1822,447 @@ function openEventDialog(event) {
   video.play().catch(() => {});
 }
 
+// ---- users (用户管理) ----------------------------------------------------
+
+function buildUserRow(user, total) {
+  const row = document.createElement('tr');
+  const isSelf = !!(state.me && user.id === state.me.id);
+
+  const nameCell = document.createElement('td');
+  const name = document.createElement('span');
+  name.className = 'user-name';
+  name.textContent = user.username || '—';
+  nameCell.appendChild(name);
+  if (isSelf) {
+    nameCell.appendChild(document.createTextNode(' '));
+    nameCell.appendChild(pill('当前用户', 'ok'));
+  }
+  row.appendChild(nameCell);
+
+  const createdCell = document.createElement('td');
+  createdCell.className = 'user-time';
+  const createdMs = numberOrNull(user.created_at_ms);
+  createdCell.textContent = createdMs !== null ? formatFull(createdMs) : '—';
+  if (createdMs !== null) createdCell.title = formatFullMs(createdMs);
+  row.appendChild(createdCell);
+
+  const loginCell = document.createElement('td');
+  loginCell.className = 'user-time';
+  const loginMs = numberOrNull(user.last_login_ms);
+  loginCell.textContent = loginMs !== null && loginMs > 0 ? formatFull(loginMs) : '从未登录';
+  if (loginMs !== null && loginMs > 0) loginCell.title = formatFullMs(loginMs);
+  row.appendChild(loginCell);
+
+  const actionsCell = document.createElement('td');
+  const actions = document.createElement('div');
+  actions.className = 'row-actions';
+
+  if (!isSelf) {
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.textContent = '重置密码';
+    reset.title = '重置该用户的密码并使其所有会话失效';
+    reset.addEventListener('click', () => openResetPassword(user));
+    actions.appendChild(reset);
+  }
+
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'danger-button';
+  remove.textContent = '删除';
+  remove.disabled = isSelf || total <= 1;
+  remove.title = isSelf
+    ? '不能删除当前登录用户'
+    : total <= 1
+      ? '不能删除最后一个用户'
+      : '删除该用户，并使其所有会话失效';
+  remove.addEventListener('click', () => deleteUser(user));
+  actions.appendChild(remove);
+
+  actionsCell.appendChild(actions);
+  row.appendChild(actionsCell);
+  return row;
+}
+
+function renderUsers(items, total) {
+  const list = $('users-list');
+  list.replaceChildren();
+  const empty = $('users-empty');
+  if (!items.length) {
+    if (empty) empty.hidden = false;
+  } else if (empty) {
+    empty.hidden = true;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const user of items) fragment.appendChild(buildUserRow(user, total));
+  list.appendChild(fragment);
+  $('users-count').textContent = `共 ${total} 个用户`;
+}
+
+async function loadUsers(quiet = false) {
+  const me = await ensureMe();
+  if (!me) return;
+  const requestId = ++state.usersRequestId;
+  let data;
+  try {
+    data = await api('/api/users');
+  } catch (err) {
+    if (requestId === state.usersRequestId && !quiet) {
+      showToast(`读取用户失败：${err.message}`, true);
+    }
+    return;
+  }
+  if (requestId !== state.usersRequestId) return;
+  const payload = data && typeof data === 'object' ? data : {};
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const total =
+    typeof payload.total === 'number' && Number.isFinite(payload.total) ? payload.total : items.length;
+  state.users = items;
+  state.usersTotal = total;
+  renderUsers(items, total);
+}
+
+async function createUser(event) {
+  event.preventDefault();
+  const username = $('new-username').value.trim();
+  const password = $('new-password').value;
+  if (!username || !password) {
+    showToast('请填写用户名和初始密码', true);
+    return;
+  }
+  if (!USERNAME_PATTERN.test(username)) {
+    showToast('用户名需为 3–32 位字母、数字、下划线、点或短横线', true);
+    return;
+  }
+  if (password.length < 8) {
+    showToast('密码至少 8 位', true);
+    return;
+  }
+  if (password.length > 200) {
+    showToast('密码不能超过 200 位', true);
+    return;
+  }
+  const button = $('create-user-btn');
+  button.disabled = true;
+  try {
+    await api('/api/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    $('new-username').value = '';
+    $('new-password').value = '';
+    showToast(`已创建用户 ${username}`);
+    await loadUsers();
+  } catch (err) {
+    showToast(`创建用户失败：${err.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function changeOwnPassword(event) {
+  event.preventDefault();
+  const current = $('my-current-password').value;
+  const next = $('my-new-password').value;
+  const confirm = $('my-confirm-password').value;
+  if (!current || !next) {
+    showToast('请填写当前密码和新密码', true);
+    return;
+  }
+  if (next.length < 8) {
+    showToast('新密码至少 8 位', true);
+    return;
+  }
+  if (next.length > 200) {
+    showToast('新密码不能超过 200 位', true);
+    return;
+  }
+  if (next !== confirm) {
+    showToast('两次输入的新密码不一致', true);
+    return;
+  }
+  const button = $('change-password-btn');
+  button.disabled = true;
+  try {
+    await api('/api/me/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password: current, new_password: next }),
+    });
+    $('my-current-password').value = '';
+    $('my-new-password').value = '';
+    $('my-confirm-password').value = '';
+    showToast('密码已修改，其他会话已退出');
+  } catch (err) {
+    showToast(`修改密码失败：${err.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function openResetPassword(user) {
+  state.resetTarget = user;
+  $('reset-password-title').textContent = `重置 ${user.username} 的密码`;
+  $('reset-password-input').value = '';
+  $('reset-password-confirm').value = '';
+  const error = $('reset-password-error');
+  error.textContent = '';
+  error.hidden = true;
+  $('reset-password-dialog').showModal();
+  $('reset-password-input').focus();
+}
+
+function resetResetPasswordForm() {
+  state.resetTarget = null;
+  $('reset-password-input').value = '';
+  $('reset-password-confirm').value = '';
+  const error = $('reset-password-error');
+  error.textContent = '';
+  error.hidden = true;
+  $('reset-password-submit').disabled = false;
+}
+
+function showResetPasswordError(message) {
+  const error = $('reset-password-error');
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+async function submitResetPassword(event) {
+  event.preventDefault();
+  const target = state.resetTarget;
+  if (!target) return;
+  const next = $('reset-password-input').value;
+  const confirm = $('reset-password-confirm').value;
+  showResetPasswordError('');
+  if (next.length < 8) {
+    showResetPasswordError('新密码至少 8 位');
+    return;
+  }
+  if (next.length > 200) {
+    showResetPasswordError('新密码不能超过 200 位');
+    return;
+  }
+  if (next !== confirm) {
+    showResetPasswordError('两次输入的新密码不一致');
+    return;
+  }
+  const button = $('reset-password-submit');
+  button.disabled = true;
+  try {
+    await api(`/api/users/${encodeURIComponent(target.id)}/password`, {
+      method: 'POST',
+      body: JSON.stringify({ new_password: next }),
+    });
+    showToast(`已重置 ${target.username} 的密码，该用户需重新登录`);
+    $('reset-password-dialog').close();
+  } catch (err) {
+    showResetPasswordError(`重置失败：${err.message}`);
+    button.disabled = false;
+  }
+}
+
+async function deleteUser(user) {
+  if (!user) return;
+  if (!state.me) {
+    showToast('当前用户信息尚未加载，请稍后重试', true);
+    return;
+  }
+  if (user.id === state.me.id) {
+    showToast('不能删除当前登录用户', true);
+    return;
+  }
+  if ((state.usersTotal ?? state.users.length) <= 1) {
+    showToast('不能删除最后一个用户', true);
+    return;
+  }
+  if (!window.confirm(`确定删除用户“${user.username}”吗？该用户的所有会话将立即失效。`)) return;
+  try {
+    await api(`/api/users/${encodeURIComponent(user.id)}`, { method: 'DELETE' });
+    showToast(`已删除用户 ${user.username}`);
+    await loadUsers();
+  } catch (err) {
+    showToast(`删除用户失败：${err.message}`, true);
+  }
+}
+
+// ---- audit logs (行为日志) -----------------------------------------------
+
+function formatAuditDetail(detail) {
+  if (detail === null || detail === undefined) return '';
+  if (typeof detail === 'string') {
+    const trimmed = detail.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        return detail;
+      }
+    }
+    return detail;
+  }
+  try {
+    return JSON.stringify(detail, null, 2);
+  } catch {
+    return String(detail);
+  }
+}
+
+function auditSuccess(entry) {
+  return !(entry.success === false || entry.success === 0 || entry.success === '0');
+}
+
+function buildAuditRow(entry) {
+  const row = document.createElement('tr');
+
+  const timeCell = document.createElement('td');
+  timeCell.className = 'audit-time';
+  const ts = numberOrNull(entry.ts_ms);
+  timeCell.textContent = ts !== null ? formatFullMs(ts) : '—';
+  if (ts !== null) timeCell.title = formatFullMs(ts);
+  row.appendChild(timeCell);
+
+  const actorCell = document.createElement('td');
+  actorCell.textContent = entry.actor || '—';
+  row.appendChild(actorCell);
+
+  const actionCell = document.createElement('td');
+  actionCell.className = 'audit-action';
+  actionCell.textContent = entry.action || '—';
+  row.appendChild(actionCell);
+
+  const targetCell = document.createElement('td');
+  targetCell.className = 'audit-target';
+  targetCell.textContent = entry.target || '—';
+  row.appendChild(targetCell);
+
+  const detailCell = document.createElement('td');
+  detailCell.className = 'audit-detail-cell';
+  const detailText = formatAuditDetail(entry.detail);
+  if (detailText) {
+    const detail = document.createElement('div');
+    detail.className = 'audit-detail clamped';
+    detail.textContent = detailText;
+    detailCell.appendChild(detail);
+    const lines = detailText.split('\n').length;
+    if (detailText.length > 140 || lines > 3) {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'text-button audit-toggle';
+      toggle.textContent = '展开';
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.addEventListener('click', () => {
+        const expanded = detail.classList.toggle('expanded');
+        toggle.textContent = expanded ? '收起' : '展开';
+        toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      });
+      detailCell.appendChild(toggle);
+    }
+  } else {
+    detailCell.textContent = '—';
+  }
+  row.appendChild(detailCell);
+
+  const ipCell = document.createElement('td');
+  ipCell.className = 'audit-ip';
+  ipCell.textContent = entry.ip || '—';
+  row.appendChild(ipCell);
+
+  const resultCell = document.createElement('td');
+  const ok = auditSuccess(entry);
+  resultCell.appendChild(pill(ok ? '成功' : '失败', ok ? 'ok' : 'warn'));
+  row.appendChild(resultCell);
+
+  return row;
+}
+
+function auditQuery() {
+  const limit = AUDIT_PAGE_SIZE;
+  const offset = state.auditOffset;
+  const action = $('audit-action').value;
+  const actor = $('audit-actor').value.trim();
+  const parts = [`limit=${limit}`, `offset=${offset}`];
+  if (action) parts.push(`action=${encodeURIComponent(action)}`);
+  if (actor) parts.push(`actor=${encodeURIComponent(actor)}`);
+  return parts.join('&');
+}
+
+function updateAuditMeta(count) {
+  const offset = state.auditOffset;
+  const total = state.auditTotal;
+  const totalKnown = typeof total === 'number';
+  $('audit-count').textContent = totalKnown
+    ? `共 ${total} 条`
+    : offset > 0 || count > 0
+      ? `已显示 ${offset + 1}–${offset + count} 条`
+      : '';
+  updatePager('audit', {
+    offset,
+    limit: AUDIT_PAGE_SIZE,
+    count,
+    total,
+    supported: true,
+  });
+}
+
+function renderAuditLogs(items) {
+  const list = $('audit-list');
+  list.replaceChildren();
+  const empty = $('audit-empty');
+  if (!items.length) {
+    const filtered = $('audit-action').value || $('audit-actor').value.trim();
+    $('audit-empty-text').textContent = filtered ? '没有匹配的行为日志。' : '暂无行为日志。';
+    if (empty) empty.hidden = false;
+    return;
+  }
+  if (empty) empty.hidden = true;
+  const fragment = document.createDocumentFragment();
+  for (const entry of items) fragment.appendChild(buildAuditRow(entry));
+  list.appendChild(fragment);
+}
+
+async function loadAuditLogs(quiet = false) {
+  const limit = AUDIT_PAGE_SIZE;
+  const offset = state.auditOffset;
+  const query = auditQuery();
+  const requestId = ++state.auditRequestId;
+  let data;
+  try {
+    data = await api(`/api/audit-logs?${query}`);
+  } catch (err) {
+    if (requestId === state.auditRequestId && !quiet) {
+      showToast(`读取行为日志失败：${err.message}`, true);
+    }
+    return;
+  }
+  if (requestId !== state.auditRequestId) return;
+  const payload = data && typeof data === 'object' ? data : {};
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const total =
+    typeof payload.total === 'number' && Number.isFinite(payload.total) ? payload.total : null;
+  const target = clampOffset(offset, limit, total, items.length);
+  if (target !== offset) {
+    state.auditOffset = target;
+    return loadAuditLogs(quiet);
+  }
+  state.auditTotal = total;
+  renderAuditLogs(items);
+  updateAuditMeta(items.length);
+}
+
+function applyAuditFilters(event) {
+  if (event) event.preventDefault();
+  state.auditOffset = 0;
+  loadAuditLogs();
+}
+
+function resetAuditFilters() {
+  $('audit-action').value = '';
+  $('audit-actor').value = '';
+  state.auditOffset = 0;
+  loadAuditLogs();
+}
+
 // ---- tabs / init --------------------------------------------------------
 
 function switchTab(name) {
@@ -1742,6 +2277,10 @@ function switchTab(name) {
     loadEvents();
   } else if (name === 'segments') {
     loadSegments();
+  } else if (name === 'users') {
+    loadUsers();
+  } else if (name === 'audit') {
+    loadAuditLogs();
   }
 }
 
@@ -1796,6 +2335,25 @@ function init() {
   $('exports-prev').addEventListener('click', () => changePage('exports', -1));
   $('exports-next').addEventListener('click', () => changePage('exports', 1));
 
+  $('logout-btn').addEventListener('click', logout);
+  $('create-user-form').addEventListener('submit', createUser);
+  $('change-password-form').addEventListener('submit', changeOwnPassword);
+  $('refresh-users').addEventListener('click', () => loadUsers());
+  $('reset-password-form').addEventListener('submit', submitResetPassword);
+  $('reset-password-cancel').addEventListener('click', () => $('reset-password-dialog').close());
+  $('reset-password-close').addEventListener('click', () => $('reset-password-dialog').close());
+  $('reset-password-dialog').addEventListener('close', resetResetPasswordForm);
+  $('reset-password-dialog').addEventListener('click', (e) => {
+    if (e.target === $('reset-password-dialog')) $('reset-password-dialog').close();
+  });
+
+  $('refresh-audit').addEventListener('click', () => loadAuditLogs());
+  $('audit-filter-form').addEventListener('submit', applyAuditFilters);
+  $('audit-action').addEventListener('change', applyAuditFilters);
+  $('audit-reset').addEventListener('click', resetAuditFilters);
+  $('audit-prev').addEventListener('click', () => changePage('audit', -1));
+  $('audit-next').addEventListener('click', () => changePage('audit', 1));
+
   const dialog = $('event-dialog');
   const modalVideo = $('event-video');
   $('event-modal-close').addEventListener('click', () => dialog.close());
@@ -1810,10 +2368,7 @@ function init() {
 
   window.addEventListener('pagehide', () => {
     if (state.sessionId) {
-      fetch(`/api/play/${encodeURIComponent(state.sessionId)}`, {
-        method: 'DELETE',
-        keepalive: true,
-      }).catch(() => {});
+      releasePlaybackSession(state.sessionId, true);
     }
   });
 
@@ -1822,8 +2377,11 @@ function init() {
     loadHealth();
     if (state.activeTab === 'events') loadEvents(true);
     if (state.activeTab === 'segments') loadSegments(true);
+    if (state.activeTab === 'users') loadUsers(true);
+    if (state.activeTab === 'audit') loadAuditLogs(true);
   });
 
+  loadMe();
   loadInfo();
   loadHealth();
   startHealthPolling();

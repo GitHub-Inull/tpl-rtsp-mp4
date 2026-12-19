@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · RTSP 录像台</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/login.js" defer></script>
+</head>
+<body class="auth-body">
+  <main class="auth-main">
+    <section class="auth-card card">
+      <div class="brand auth-brand">
+        <div class="brand-mark">R</div>
+        <div>
+          <h1>RTSP 录像台</h1>
+          <p id="auth-subtitle">请登录以继续</p>
+        </div>
+      </div>
+
+      <p id="auth-loading" class="auth-loading" role="status">正在检查登录状态…</p>
+
+      <form id="login-form" class="auth-form" novalidate hidden>
+        <h2>登录</h2>
+        <label>用户名
+          <input id="login-username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+        </label>
+        <label>密码
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button id="login-submit" class="primary auth-submit" type="submit">登录</button>
+      </form>
+
+      <form id="setup-form" class="auth-form" novalidate hidden>
+        <h2>创建管理员</h2>
+        <p class="auth-note">当前还没有任何用户。请创建第一个账号，创建后将自动登录。所有登录用户权限相同，均可管理用户和查看日志。</p>
+        <label>用户名
+          <input id="setup-username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="3–32 位字母、数字、_ . -" required>
+        </label>
+        <label>密码
+          <input id="setup-password" name="password" type="password" autocomplete="new-password" placeholder="至少 8 位" required>
+        </label>
+        <label>确认密码
+          <input id="setup-confirm" name="password_confirm" type="password" autocomplete="new-password" placeholder="再次输入密码" required>
+        </label>
+        <button id="setup-submit" class="primary auth-submit" type="submit">创建管理员</button>
+      </form>
+
+      <button id="auth-retry" class="primary auth-submit" type="button" hidden>重新连接</button>
+      <p id="auth-error" class="form-error" role="alert" hidden></p>
+
+      <p class="auth-note">登录状态由 HttpOnly 会话 Cookie 维护。请勿在公共设备上保持登录。</p>
+    </section>
+  </main>
+</body>
+</html>

@@ -35,6 +35,12 @@ services:
       CAMERA_ID: ${CAMERA_ID:-camera1}
       CAMERA_NAME: ${CAMERA_NAME:-室内监控}
       API_TOKEN: ${API_TOKEN:-}
+      # Web login/session/audit settings.  All users have the same permissions.
+      AUTH_SESSION_TTL_SECONDS: ${AUTH_SESSION_TTL_SECONDS:-604800}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      AUTH_MAX_FAILED_ATTEMPTS: ${AUTH_MAX_FAILED_ATTEMPTS:-10}
+      AUTH_LOCKOUT_SECONDS: ${AUTH_LOCKOUT_SECONDS:-900}
+      AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-0}
       SEGMENT_SECONDS: ${SEGMENT_SECONDS:-300}
       SEGMENT_AT_CLOCKTIME: ${SEGMENT_AT_CLOCKTIME:-false}
       # Indexing (recent directories are scanned incrementally; full scan is

@@ -19,6 +19,10 @@
     <div class="top-status">
       <span id="status-dot" class="dot"></span>
       <span id="status-text">连接中…</span>
+      <div class="auth-area">
+        <span class="user-chip">当前用户 <strong id="current-user">—</strong></span>
+        <button id="logout-btn" class="logout-btn text-button" type="button">退出登录</button>
+      </div>
       <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API 文档</a>
     </div>
   </header>
@@ -27,6 +31,8 @@
     <button class="tab active" data-tab="playback">回放与导出</button>
     <button class="tab" data-tab="segments">分片</button>
     <button class="tab" data-tab="events">事件</button>
+    <button class="tab" data-tab="users">用户</button>
+    <button class="tab" data-tab="audit">行为日志</button>
   </nav>
 
   <main>
@@ -200,6 +206,147 @@
         <button id="events-next" type="button">下一页</button>
       </div>
     </section>
+
+    <section id="tab-users" class="tab-panel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>用户管理</h2>
+            <p class="section-note muted">当前所有登录用户权限相同，均可管理用户和查看日志。请妥善保管账号密码。</p>
+          </div>
+        </div>
+        <div class="admin-grid">
+          <form id="create-user-form" class="admin-form" novalidate>
+            <h3>创建用户</h3>
+            <div class="form-grid">
+              <label>用户名
+                <input id="new-username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="3–32 位字母、数字、_ . -">
+              </label>
+              <label>初始密码
+                <input id="new-password" type="password" autocomplete="new-password" placeholder="至少 8 位">
+              </label>
+            </div>
+            <div class="form-actions">
+              <button id="create-user-btn" class="primary" type="submit">创建用户</button>
+            </div>
+          </form>
+          <form id="change-password-form" class="admin-form" novalidate>
+            <h3>修改我的密码</h3>
+            <div class="form-grid">
+              <label>当前密码
+                <input id="my-current-password" type="password" autocomplete="current-password">
+              </label>
+              <label>新密码
+                <input id="my-new-password" type="password" autocomplete="new-password" placeholder="至少 8 位">
+              </label>
+              <label>确认新密码
+                <input id="my-confirm-password" type="password" autocomplete="new-password">
+              </label>
+            </div>
+            <div class="form-actions">
+              <button id="change-password-btn" type="submit">修改密码</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>全部用户 <span id="users-count" class="count-note muted"></span></h2>
+          <button id="refresh-users" class="text-button" type="button">刷新用户</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="users-table">
+            <thead>
+              <tr>
+                <th>用户名</th>
+                <th>创建时间</th>
+                <th>最后登录</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="users-list"></tbody>
+          </table>
+        </div>
+        <div id="users-empty" class="empty-state" hidden>
+          <p>暂无用户数据。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-audit" class="tab-panel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>行为日志</h2>
+            <p class="section-note muted">记录登录、用户管理、播放、导出、事件查看与重扫等操作；不记录健康/状态轮询、日志查看本身与静态资源请求。</p>
+          </div>
+          <button id="refresh-audit" class="text-button" type="button">刷新日志</button>
+        </div>
+        <form id="audit-filter-form" class="filter-row" novalidate>
+          <label class="filter-field">动作
+            <select id="audit-action">
+              <option value="">全部动作</option>
+              <option value="auth.setup">首次设置 (auth.setup)</option>
+              <option value="auth.login.success">登录成功 (auth.login.success)</option>
+              <option value="auth.login.failure">登录失败 (auth.login.failure)</option>
+              <option value="auth.login.blocked">登录受限 (auth.login.blocked)</option>
+              <option value="auth.logout">退出登录 (auth.logout)</option>
+              <option value="user.create">创建用户 (user.create)</option>
+              <option value="user.delete">删除用户 (user.delete)</option>
+              <option value="user.password.change">修改自己的密码 (user.password.change)</option>
+              <option value="user.password.reset">重置他人密码 (user.password.reset)</option>
+              <option value="play.start">开始回放 (play.start)</option>
+              <option value="play.stop">停止回放 (play.stop)</option>
+              <option value="live.start">开始实时预览 (live.start)</option>
+              <option value="live.stop">停止实时预览 (live.stop)</option>
+              <option value="export.create">创建导出 (export.create)</option>
+              <option value="export.download">下载导出 (export.download)</option>
+              <option value="event.list">查看事件列表 (event.list)</option>
+              <option value="event.view">查看事件详情 (event.view)</option>
+              <option value="event.clip">播放事件片段 (event.clip)</option>
+              <option value="segment.list">查看分片列表 (segment.list)</option>
+              <option value="rescan">触发重扫 (rescan)</option>
+              <option value="event.ingest">提交事件 (event.ingest)</option>
+            </select>
+          </label>
+          <label class="filter-field">用户
+            <input id="audit-actor" type="search" placeholder="精确匹配，如 admin / api-token" autocomplete="off">
+          </label>
+          <div class="filter-actions">
+            <button id="audit-apply" class="primary" type="submit">筛选</button>
+            <button id="audit-reset" type="button">重置</button>
+          </div>
+        </form>
+        <div class="panel-meta">
+          <span id="audit-count" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table audit-table" id="audit-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>用户</th>
+                <th>动作</th>
+                <th>目标</th>
+                <th>详情</th>
+                <th>IP</th>
+                <th>结果</th>
+              </tr>
+            </thead>
+            <tbody id="audit-list"></tbody>
+          </table>
+        </div>
+        <div id="audit-empty" class="empty-state" hidden>
+          <p id="audit-empty-text">暂无行为日志。</p>
+        </div>
+        <div id="audit-pager" class="pager" hidden>
+          <button id="audit-prev" type="button">上一页</button>
+          <span id="audit-page-info" class="pager-info muted"></span>
+          <button id="audit-next" type="button">下一页</button>
+        </div>
+      </div>
+    </section>
   </main>
 
   <dialog id="event-dialog" class="modal">
@@ -212,6 +359,29 @@
     </div>
     <video id="event-video" controls playsinline></video>
     <p id="event-modal-caption" class="modal-caption"></p>
+  </dialog>
+
+  <dialog id="reset-password-dialog" class="modal modal-small">
+    <div class="modal-head">
+      <div>
+        <h2 id="reset-password-title">重置用户密码</h2>
+        <p class="muted">重置后该用户的所有会话将立即失效，需要重新登录。</p>
+      </div>
+      <button id="reset-password-close" class="icon-button" type="button" aria-label="关闭">×</button>
+    </div>
+    <form id="reset-password-form" class="modal-form" novalidate>
+      <label>新密码
+        <input id="reset-password-input" type="password" autocomplete="new-password" placeholder="至少 8 位">
+      </label>
+      <label>确认新密码
+        <input id="reset-password-confirm" type="password" autocomplete="new-password">
+      </label>
+      <p id="reset-password-error" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="reset-password-cancel" type="button">取消</button>
+        <button id="reset-password-submit" class="primary" type="submit">重置密码</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toast" class="toast" role="status"></div>
