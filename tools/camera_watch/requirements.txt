@@ -1,0 +1,5 @@
+# Local camera-watch prototype dependencies (NOT the NAS runtime).
+# Keep these out of the top-level requirements.txt; they are installed only for
+# local development/testing of tools/camera_watch.
+numpy==2.5.5
+opencv-python-headless==5.1.0.95

@@ -6,3 +6,9 @@ pytest==9.2.0
 httpx==0.29.0
 # Parse Docker Compose files in deployment tests
 PyYAML==6.0.5
+
+# Local camera-watch prototype (synthetic-image tests + mock vision API only).
+# These are deliberately not added to requirements.txt: the NAS runtime does
+# not import tools/camera_watch.
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
