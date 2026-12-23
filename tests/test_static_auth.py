@@ -6,6 +6,7 @@ a substitute for a browser or the backend API tests.
 import re
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 STATIC = Path(__file__).resolve().parents[1] / 'static'
 # The main SPA template must live outside the public static tree (M4); only
@@ -52,6 +53,18 @@ def js_function(source, name):
     return re.sub(r'\s+', '', code).replace('"', "'")
 
 
+def asset_url(urls, path):
+    matches = [url for url in urls if url and url.split('?', 1)[0] == path]
+    assert len(matches) == 1, (path, urls)
+    return matches[0]
+
+
+def asset_version(url):
+    values = parse_qs(urlsplit(url).query).get('v', [])
+    assert len(values) == 1 and values[0], url
+    return values[0]
+
+
 # ---- login / setup page ---------------------------------------------------
 
 
@@ -60,15 +73,26 @@ def test_spa_template_is_not_served_from_public_static_tree():
     assert not (STATIC / 'index.html').exists()
     # Only the login page remains as HTML in the public static directory.
     assert sorted(path.name for path in STATIC.glob('*.html')) == ['login.html']
-    # The template keeps referencing the public SPA assets at their old URLs.
+    # The template keeps referencing the public SPA assets.
     assert '/static/app.js' in INDEX_HTML
     assert '/static/style.css' in INDEX_HTML
 
 
+def test_public_assets_have_cache_busting_version_parameters():
+    index = parse(INDEX_HTML)
+    login = parse(LOGIN_HTML)
+    index_css_version = asset_version(asset_url(index.stylesheets, '/static/style.css'))
+    login_css_version = asset_version(asset_url(login.stylesheets, '/static/style.css'))
+    # Both pages must pin the same stylesheet version.
+    assert index_css_version == login_css_version
+    assert asset_version(asset_url(index.scripts, '/static/app.js'))
+    assert asset_version(asset_url(login.scripts, '/static/login.js'))
+
+
 def test_login_page_is_standalone_with_login_and_setup_forms():
     page = parse(LOGIN_HTML)
-    assert '/static/style.css' in page.stylesheets
-    assert '/static/login.js' in page.scripts
+    assert any(src and src.split('?', 1)[0] == '/static/style.css' for src in page.stylesheets)
+    assert any(src and src.split('?', 1)[0] == '/static/login.js' for src in page.scripts)
     assert not any(src and ('app.js' in src or 'hls' in src.lower()) for src in page.scripts)
     assert 'hls' not in LOGIN_HTML.lower()
     assert {

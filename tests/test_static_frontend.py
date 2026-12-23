@@ -44,7 +44,7 @@ def function(name):
 
 
 def test_literal_dom_references(page):
-    assert '/static/app.js' in page.scripts
+    assert any(src and src.startswith('/static/app.js') for src in page.scripts)
     ids = set(re.findall(r'''(?:\$|document\.getElementById)\(\s*['"]([\w-]+)['"]\s*\)''', JS))
     assert {'play-btn', 'video', 'event-dialog'} <= ids <= page.elements.keys()
 

@@ -729,7 +729,7 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 ## 登录认证、会话与行为审计
 
 - 除登录页、静态资源、`GET /api/health` 和带 `API_TOKEN` 的 `POST /api/events` 外，所有 Web 页面与 API 都要求有效会话；未登录访问页面会 302 到 `/login`，访问 API 返回 401。`/docs`、`/openapi.json`、`/redoc`、`/hls/*`、`/live/*` 同样受保护。
-- 所有需要会话的响应（页面、API、媒体 200/206、缩略图、HLS/直播分片、事件片段、导出下载、重定向和错误）统一带 `Cache-Control: private, no-store`（并带 `Pragma: no-cache`、`Expires: 0`）；`/api/auth/status`、`/api/health`、`/login`、登录/设置/登出响应也禁止缓存；公开静态 CSS/JS/HLS 资源可继续缓存。主 SPA 模板位于 `app/templates/index.html`，不在公开 `static/` 目录，匿名访问 `/static/index.html` 不会得到模板。
+- 所有需要会话的响应（页面、API、媒体 200/206、缩略图、HLS/直播分片、事件片段、导出下载、重定向和错误）统一带 `Cache-Control: private, no-store`（并带 `Pragma: no-cache`、`Expires: 0`）；`/api/auth/status`、`/api/health`、`/login`、登录/设置/登出响应也禁止缓存；公开静态 CSS/JS/HLS 资源返回 `Cache-Control: no-cache`（保留 ETag/Last-Modified 让浏览器重新验证，避免部署后继续使用旧 `app.js`/`style.css`）。主 SPA 模板位于 `app/templates/index.html`，不在公开 `static/` 目录，匿名访问 `/static/index.html` 不会得到模板。
 - 首次部署且 `users` 表为空时，打开 `/login` 会要求创建第一个用户（`POST /api/setup`）；之后由任意已登录用户创建/删除用户或重置密码。所有登录用户权限相同：都能使用全部功能、管理用户、查看行为日志，暂不做角色/权限区分。首次 setup 的用户创建、首会话插入和 last_login 更新在同一个 SQLite 写事务内完成，失败会整体回滚，并发 setup 只可能成功一个。用户名 `anonymous`、`api-token`（大小写不敏感）保留给审计标识，不能用于创建账号；若数据库中已存在同名账号，其登录和已有会话会被拒绝。
 - 浏览器只保存会话令牌（`tpl_session` cookie）：`HttpOnly`、`SameSite=Lax`、`Path=/`、`Max-Age=AUTH_SESSION_TTL_SECONDS`；`AUTH_COOKIE_SECURE=true` 时额外带 `Secure`。数据库 `auth_sessions` 只存令牌的 SHA-256 哈希。退出登录、会话过期、修改/重置密码、删除用户后，相应会话立即失效；修改自己的密码只保留当前会话。密码修改与“撤销其他会话”在同一 SQLite 写事务内提交；登录在插入会话前会再次确认刚验证的密码哈希未变化；重置他人密码、删除用户同样在事务内撤销会话。`POST /api/users/{id}/password` 拒绝当前用户（请用 `/api/me/password` 并校验当前密码）。
 - 密码只存 PBKDF2-HMAC-SHA256 哈希（随机盐、210000 次迭代、常量时间比较），登录/用户 API 不返回哈希；登录失败按“客户端 IP + 用户名”做内存限流（`AUTH_MAX_FAILED_ATTEMPTS`/`AUTH_LOCKOUT_SECONDS`），超限返回 429。每次登录先原子预占尝试额度，避免并发请求绕过预检查；被阻止（429）的审计按 60 秒时间桶聚合（首条立即写入、计数在桶滚动/进程退出时更新），不会每个 429 都写库。未知用户与错误密码返回同一 401 文案，未知用户也会执行一次等成本校验，避免明显的用户枚举。
@@ -743,7 +743,7 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 ## 安全与访问控制
 
 - 所有 Web 页面/API 默认要求登录；登录/会话机制见上一节。**所有已登录用户权限相同**，都可管理用户、重置他人密码、查看行为日志；请只给可信人员账号，暂不支持角色/权限细分。
-- 需要会话/认证交互的响应带 `Cache-Control: private, no-store`；请在反向代理/CDN 层不要覆盖或共享缓存这些响应（公开静态 CSS/JS/HLS 资源可另行缓存）。不要把 `8080` 直接暴露到公网；如需远程访问，请在前方增加 HTTPS 反向代理、统一身份认证/访问控制和额外的登录限流，并在 `.env` 设置 `AUTH_COOKIE_SECURE=true`。`AUTH_COOKIE_SECURE` 为 `false` 时，会话 cookie 可能经明文 HTTP 传输。
+- 需要会话/认证交互的响应带 `Cache-Control: private, no-store`；请在反向代理/CDN 层不要覆盖或共享缓存这些响应（公开静态 CSS/JS/HLS 资源默认 `Cache-Control: no-cache`，由浏览器重新验证）。不要把 `8080` 直接暴露到公网；如需远程访问，请在前方增加 HTTPS 反向代理、统一身份认证/访问控制和额外的登录限流，并在 `.env` 设置 `AUTH_COOKIE_SECURE=true`。`AUTH_COOKIE_SECURE` 为 `false` 时，会话 cookie 可能经明文 HTTP 传输。
 - 首次 `setup`（`users` 表为空时）无需登录即可创建第一个用户；请在部署完成后尽快打开页面完成初始化，或在初始化前用防火墙/反向代理限制访问来源。
 - `API_TOKEN` 仅用于 `POST /api/events`，不用于 Web 登录；未设置时该事件接口不鉴权。`/api/info` 只报告是否已配置 Token，不返回 Token 本身。`API_TOKEN`、会话 Cookie 和 RTSP 密码不应写入 URL、日志或文档。
 - 密码使用 PBKDF2-HMAC-SHA256（随机盐、210000 次迭代）；会话令牌在数据库中只保存 SHA-256 哈希。不要把数据库文件或 `.env` 交给不可信的人。

@@ -12,10 +12,14 @@ def assert_no_store(response):
 
 
 def _assert_public_static_cacheable(response):
-    # CSS/JS/HLS assets are still allowed to be cached; the exact policy is
-    # left to StaticFiles/reverse proxy.  It must not be forced private/no-store.
+    # CSS/JS/HLS assets must be revalidated (no-cache) instead of being left
+    # without a policy or forced private/no-store.  ETag/Last-Modified remain
+    # available so a deploy cannot be masked by an indefinitely cached app.js.
     assert response.status_code == 200
-    assert "no-store" not in response.headers.get("cache-control", "").lower()
+    cache_control = response.headers.get("cache-control", "").lower()
+    assert cache_control == "no-cache", response.headers
+    assert "no-store" not in cache_control and "private" not in cache_control
+    assert response.headers.get("etag") or response.headers.get("last-modified")
 
 
 # ---- auth/session responses --------------------------------------------

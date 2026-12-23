@@ -639,8 +639,15 @@ def _apply_cache_policy(method: str, path: str, response: Any) -> None:
     This runs in the authentication middleware so it applies uniformly to
     FileResponse media (including 200/206), thumbnails, HLS/live segments,
     event clips, export downloads, pages, API JSON and redirects/errors.
+
+    Public CSS/JS/HLS assets are marked ``no-cache`` so the browser keeps the
+    response's ETag/Last-Modified and revalidates it.  This avoids a stale
+    cached app.js/style.css continuing to send old API requests after a
+    deploy.  They are never marked private/no-store; HTML and all session or
+    auth responses remain private/no-store.
     """
     if _is_cacheable_public_request(method, path) and response.status_code < 400:
+        response.headers["Cache-Control"] = "no-cache"
         return
     _apply_private_no_store(response)
 
