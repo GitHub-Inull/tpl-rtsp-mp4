@@ -898,7 +898,7 @@ def test_chat_success_sends_auth_and_data_url_without_logging_secret(monkeypatch
         monkeypatch.delenv("TEST_CAMERA_WATCH_KEY")
         client.chat("prompt", b"\xff\xd8image")
     assert "sk-super-secret-value" not in str(missing.value)
-    assert "TEST_CAMERA_WATCH_KEY" in str(missing.value)
+    assert "TEST_CAMERA_WATCH_KEY" not in str(missing.value)
 
 
 def test_chat_retries_limited_transient_failures(monkeypatch):

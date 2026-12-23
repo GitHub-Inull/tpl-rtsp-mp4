@@ -1,6 +1,65 @@
 # 摄像头标定失效检测与自动重标定：独立审计
 
-## 最终独立复核：可提交为本地原型
+## YAML 配置最终独立复核：可提交为本地原型
+
+**H9b 已闭合，未发现新的提交阻塞。** 配置加载器现在检查结构、类型和单字段范围；[标定语义](tools/camera_watch/settings.py#L108-L152)与[监测语义](tools/camera_watch/settings.py#L174-L254)在命令合并显式 CLI 覆盖后再执行。人工标定[仅完整验证最终标定配置](tools/camera_watch/calibrate.py#L1066-L1085)，监测[完整验证合并后的标定和监测配置](tools/camera_watch/camera_watch.py#L1846-L1891)。最终语义无效时两个命令均以脱敏 `config_error` 退出，而不是静默接受。
+
+| 复核场景（内存 YAML、合成帧、捕获替身） | 独立重跑 |
+|---|---|
+| `calibration: {min_consensus: 3, max_frames: 2}` + `--max-frames 3` | `watch` 退出 0，`calibrate --dry-run` 退出 2；两者无覆盖时均退出 1 / `config_error`。 |
+| `watch: {min_calibration_frames: 2}` + `calibration: {min_consensus: 3}` + `--min-consensus 2` | `watch` 退出 0，`calibrate --dry-run` 退出 2。无覆盖时 watch 退出 1 / `config_error`；人工 `calibrate --dry-run` 不受无关 watcher 约束，正常退出 2。 |
+| 库层加载后由调用方验证 | 两份输入均可通过 `load_settings()` 的结构检查。第一份的 `calibration.validate()` / `watch.validate()` 都拒绝；第二份的 `calibration.validate()` 成功，`watch.validate()` 拒绝。库调用方须对最终使用的配置执行完整校验。 |
+
+[新增合并回归](tests/test_vision_settings.py#L1054-L1196)通过。[配置文档](tools/camera_watch/README.md#L75-L105)明确了两阶段校验，不把无关 section 的交叉约束施加给另一个命令。既有 H8（实际掩码 margin 和 YAML/CLI `lighting`）、H9（API 延迟、覆盖和未使用环境默认）、H10（物理边界、API/解析错误脱敏与预算）及 M8/M9/L2 回归均通过；前期几何、状态机、存储及 API/捕获隔离回归未见失败。
+
+**最终独立测试：** 五个视觉模块 `241 passed, 1 skipped in 7.89s`（本机 Windows 不允许创建 symlink）；全量排除指定私有 YAML 用例 `717 passed, 8 skipped, 1 deselected, 1 xfailed, 1 warning in 86.67s`（既有 Starlette/AnyIO 弃用警告）；两个 `--help` 均退出 0。只编辑本报告，不读取私有文件，不读取真实凭据，不连接真实 API 或摄像头。
+
+**残余风险（不阻塞本地原型提交）：** YAML 路径由受信操作员控制，不是路径沙盒；在能创建符号链接的环境补跑对应回归。维持单写者规则；底层相机硬件 I/O 与原生日志隔离、昼夜/遮挡/视差的实际误报率、远端网络取消及参考图隐私仍需在获授权的现场另行验证。通过本地原型审计不授权 NAS 接入或生产部署。
+
+---
+
+## YAML 修复前一轮独立复核（历史结论：当时仍有一项优先级阻塞）
+
+本轮关闭 H8、原 H9 的 API 部分、H10 的已报复现，以及 M8/M9/L2 的已报边界。前期视觉原型回归没有新增失败。但[契约 §7.3](docs/camera-watch-contract.md#L238-L254)要求显式 CLI 覆盖配置；API 现已按此处理，`calibration` / `watch` 的语义校验仍在覆盖之前，因此当前 YAML 增量**仍不建议提交为已通过验收**。
+
+**H9b — 非 API 的低优先级字段仍可否决有效 CLI 覆盖。** [配置构造](tools/camera_watch/settings.py#L705-L707)先构造并校验 `CalibrationConfig` 和 `WatchConfig`，尤其是[标定/监测语义验证](tools/camera_watch/settings.py#L545-L586)。CLI 后续才应用 [watch 覆盖](tools/camera_watch/camera_watch.py#L1846-L1883)和[calibrate 覆盖](tools/camera_watch/calibrate.py#L1065-L1081)。使用内存 YAML `calibration: {min_consensus: 3, max_frames: 2}`，两个 CLI 均传 `--max-frames 3` 和合成输入；最终有效值 `3 / 3` 合法，但两者均在 I/O 前退出 1：`config_error … min_consensus must not exceed max_frames`。其次 `watch: {min_calibration_frames: 2}` 配 `calibration: {min_consensus: 3}`，两者加 `--min-consensus 2` 也会在覆盖前失败；对人工 `calibrate`，该约束甚至来自不使用的 watcher 行为。
+
+**放行条件：** 保留 YAML 结构、已知键、字段类型和资源边界校验；对支持 CLI 覆盖的值先合并再验证选定命令的最终语义组合，与 API 路径一致。两个 CLI 分别验证“被正确覆盖可运行”和“最终仍无效则拒绝”；watch 仍验证自己的采样组合，人工 `calibrate` 不因不使用的 watcher 组合无法执行。若项目确实要求源 YAML 本身在覆盖之前即达到所有非 API 语义约束，应先明确修改契约和 README（不要继续宣称无条件 CLI 覆盖）。
+
+| 之前问题 | 本轮结果 |
+|---|---|
+| **H8 已闭合** | 独立内存 YAML 设置 `watch.background_mask_margin: 0.4`，记录实际 `_feature_mask` 参数为 **0.4**；[底层接线](tools/camera_watch/camera_watch.py#L990-L1015)完整。[示例](tools/camera_watch/config.example.yaml#L21-L24)包含 `lighting`。[标定](tools/camera_watch/calibrate.py#L1043-L1063)按有效 `images` 与 YAML/CLI 标签配对、拒绝空标签和不一致长度，[回归](tests/test_vision_settings.py#L647-L746)验证 CLI 覆盖与生效；watch 不使用这些标签做运行或写入。 |
+| **原 H9 API 路径已闭合** | [API 构造器](tools/camera_watch/settings.py#L590-L627)应用 env/YAML/CLI 后验证有效 API，API 不用时可跳过语义校验。两个 CLI 覆盖无效 env、无 API 的无配置 watch、配置无效 URL 被合法 CLI 修复、最终无效安全拒绝及合法 env 继承均有[回归](tests/test_vision_settings.py#L748-L829)及[最终无效 watch 回归](tests/test_vision_settings.py#L1009-L1027)。独立额外复现确认合法 CLI API URL 确可修复原 YAML URL，calibrate 进入预期 dry-run 状态。保留上面的 H9b。 |
+| **H10 已报复现闭合** | 独立重跑比例 2、特征数 0、3×3 网格配置 10 个单元、亮度 300/400、非法 API 端口/凭据/环境名、显式空 watch section、anchor/alias、malformed YAML、400 位 interval：均抛脱敏的 `SettingsError`；巨大整数报 `interval is out of range`，没有裸 `OverflowError`，格式化 traceback 不包含合成 YAML 原文标记。`_api_key()` 缺失返回固定安全文案，不回显合法占位环境名。[实际读大小、深度、事件数](tools/camera_watch/settings.py#L314-L359)限制先于构造；[API 验证与缺失 Key](tools/camera_watch/api_client.py#L359-L416)／[固定缺失诊断](tools/camera_watch/api_client.py#L472-L477)只输出安全诊断；[安全回归](tests/test_vision_settings.py#L831-L970)涵盖边界。 |
+| **M8/M9/L2 已报复现闭合** | 独立确认 YAML `${not-valid}` 与 NUL 拒绝，`CalibrationConfig(grid=GridSpec(4,4)).validate()` 正常。空 CLI 值、非法 env 语法有[回归](tests/test_vision_settings.py#L972-L1007)，相对路径和[可信操作员边界](tools/camera_watch/README.md#L97-L105)已明确；不把 operator YAML 当沙盒，版本化 store 的内部参考边界仍保留。 |
+
+**测试与范围。** 五个视觉模块独立运行：`237 passed, 1 skipped in 7.73s`（Windows 未授权创建 symlink）；全量按要求排除指定私有 YAML 用例：`713 passed, 8 skipped, 1 deselected, 1 xfailed, 1 warning in 84.05s`（既有 Starlette/AnyIO 弃用警告）；两个 CLI `--help` 均退出 0。视觉套件包含 H1–H7、H3b/H4b/H6b/H7b、H3c/H6c 的既有回归。额外探针用隔离环境、合成帧、内存 YAML 和替身，不读取真实 Key，不连接网络/摄像头。只编辑本报告，不读取私有文件内容。
+
+**残余风险。** 修复 H9b 后再独立复核；局部 YAML 验证不等同现场可靠性或可信路径沙盒。符号链接/重解析点应在支持环境测试；现场灯光、硬件后端、网络取消语义及参考图隐私仍需单独验证；维持单写者规则。
+
+---
+
+## YAML 配置支持首次审计（历史结论：当时仍阻塞）
+
+新增 YAML 支持改变了提交范围。此前原型状态机/几何的放行结论仍是历史基线；当前增量不满足[契约 §7.3](docs/camera-watch-contract.md#L238-L254)。两个 CLI 与普通配置已连通，但配置存在被接受后不生效、低优先级劫持运行和安全诊断边界不完整的问题。
+
+| 项目 | 证据、复现与建议 |
+|---|---|
+| **H8 可调项缺失或静默失效** | [示例](tools/camera_watch/config.example.yaml#L31-L46)允许 `watch.background_mask_margin`，但[运行时](tools/camera_watch/camera_watch.py#L386-L395)固定用 0.01，[reference 选择](tools/camera_watch/camera_watch.py#L975-L989)不传配置；离线实际运行 watcher、记录 mask 调用：设置 0.4，实际仍为 **0.01**。`--lighting` 是已有可调标定项，[只来自 CLI](tools/camera_watch/calibrate.py#L994-L1008)，`lighting: [day]` 被 YAML 当成未知键。**放行：** 把 margin 接到实际背景掩码，加运行行为回归；支持与有效 images 配对的 YAML lighting 和显式列表覆盖，并补示例/文档。 |
+| **H9 先校验低优先级 API 值，CLI 覆盖失败；无配置路径回归** | [`load_settings(None)` 和 `_build_api`](tools/camera_watch/settings.py#L502-L525)提前应用和校验 API 环境默认，两个 CLI 分别在[监测](tools/camera_watch/camera_watch.py#L1720-L1726)、[标定](tools/camera_watch/calibrate.py#L975-L980)加载后才合并覆盖。清空真实环境，用假 `CAMERA_WATCH_API_URL=http://bad-env.test`，两 CLI 再显式指定有效 HTTPS 地址，均在读图/打开捕获之前返回 1 `config_error`。没启用 API 的无配置 watcher 也会被此前未使用的无效 API env 拦截；配置内的组合校验还可能先于一次合法的 CLI 修复。**放行：** 分离 YAML 解析/结构/type 校验与最终有效值校验，先合并默认/env/YAML/CLI 再校验有效组合；无配置且不使用 API 时不校验 API env；两个 CLI 均测试错误 env 被合法更高优先级值覆盖、缺省 env 正常继承、最终无效值明确拒绝。 |
+| **H10 配置入口可接受无效值或回显敏感材料** | [阈值校验](tools/camera_watch/models.py#L412-L440)接受 `min_inlier_ratio: 2`、`max_features: 0`、默认 3×3 网格下 `min_occupied_cells: 10`；[帧质量配置](tools/camera_watch/settings.py#L175-L193)接受亮度下限 300/上限 400；[API 校验](tools/camera_watch/api_client.py#L348-L364)接受带非法端口的 HTTPS URL 和任意非空 `api_key_env` 字符串。已离线验证：错误地将合成秘密占位字符串填为 `api_key_env` 后，查找失败时[`_api_key`](tools/camera_watch/api_client.py#L451-L458)回显该完整值（这是 CLI 可打印的实际错误路径）；独立库调用中，[YAML 解析异常的链](tools/camera_watch/settings.py#L278-L298)会在 traceback 打出合成原文标记，尽管 CLI 仅打 `str(exc)` 时不回显。另 `watch: null`/`api: null` 被当成默认，400 位整数转 interval 引发裸 `OverflowError` 而非字段级 `SettingsError`；[加载器](tools/camera_watch/settings.py#L237-L298)允许 alias，只有预读 stat 文件上限，没有实际读字节/深度/alias 约束。本轮未构造大爆炸负载。**放行：** 校验阈值物理范围和内部关系、API 端口/authority、env 名结构和数值边界；错误中不回显环境字段实际内容（即使恰好也是合法标识符），且从公共错误去除不可信底层异常文本。拒绝显式非映射 section、递归/无界 aliases，对读取、结构深度和转换资源设预算；用合成标记测试 CLI 与库异常，包括 malformed YAML、误填 API key、巨大整数、YAML alias 等。 |
+
+**M/L（非阻塞独立项）。** **M8**：[源展开](tools/camera_watch/settings.py#L333-L363)正确推迟到 watchdog 需要的配置源，仅 `calibrate` 或显式 `--source` 时不依赖 RTSP env；但 `${not-valid}` 目前当本地路径接受，含 NUL 的源在这台 Windows 上亦被接受，CLI 空字符串（如 `--store ''`、`--operator ''`）与 YAML 严格性不一致。建议仅对最终生效的输入做明确定义的空值/控制字符/插值校验。**M9**：现有 `CalibrationConfig` 类从原 CLI 模块 re-export（同对象测试通过），但移动后 [grid 验证](tools/camera_watch/settings.py#L49-L81)不再接受之前受支持的公开 `GridSpec` 对象；实际调用 `CalibrationConfig(grid=GridSpec(4,4)).validate()` 报错。恢复兼容或声明库 API 变更。**L2**：[路径](tools/camera_watch/settings.py#L301-L329)按 YAML 所在目录、CLI 按 CWD；直接 operator YAML 的 `..`/symlink 属可信显式路径，`resolve()` 后传入绝对路径，没有把 YAML 格式误当成沙盒。建议在 README 区分可信 YAML 路径与版本化 store 内部记录的 containment，并为外部目录、异常本地路径加回归。与 CLI 同名参数全部同步后，更新[字段表](tools/camera_watch/README.md#L75-L108)和示例。README 可以明确多视角运行参数与人工 `operator`/`notes` 的作用范围。
+
+**已验证通过的路径。** 配置 schema 通过 dataclass 字段动态覆盖 MotionThresholds、RoiLimits、CalibrationConfig 和 VisionApiConfig，除上述遗漏/执行问题；[`limits` 已传给 watcher 的 RoiStore](tools/camera_watch/camera_watch.py#L1831-L1837)和[标定的 RoiStore](tools/camera_watch/calibrate.py#L1049-L1055)。正常有效 env 默认、YAML scalar 和 CLI 替换列表、true-only 布尔、共用一个配置、延迟 `source`、重复/非字符串/未知键、常见类型、绝大多数普通越界和 CLI 正常错误脱敏均已有回归。[新测试](tests/test_vision_settings.py)使用合成图像、临时配置、环境标记和捕获/API 替身；API 配置验证本身未读取实际 Key 或连接网络。[示例](tools/camera_watch/config.example.yaml)为占位值；PyYAML 已是开发依赖，只新增于[原型依赖](tools/camera_watch/requirements.txt)，非 NAS 运行时。
+
+**独立测试结果。** 五个视觉测试模块 `221 passed, 1 skipped in 5.96s`（Windows 当前权限不能创建 symlink）；全量按要求排除指定私有 YAML 用例 `697 passed, 8 skipped, 1 deselected, 1 xfailed, 1 warning in 104.20s`（既有 Starlette/AnyIO 弃用警告）；两个 CLI `--help` 均退出 0。负面探针使用合成配置/内存替身，无真实 API、摄像头或凭据。只改审计报告，未读取私有文件。
+
+**提交门槛与残余风险。** 修复 H8–H10、补端到端覆盖并重跑两组测试后复核。配置应仅由受信操作员维护，非沙盒；真实 RTSP 日志隔离、跨平台链接、图像隐私、网络和现场可靠性仍受前述原型限制。
+
+---
+
+## YAML 增量之前的独立复核（历史结论：可提交为本地原型）
 
 H3c、H6c 已闭合；已重跑 H3b、H4b、H6b、H7b 和原始几何/状态机/存储复现，未发现新的提交阻塞。此结论仅针对[原型契约](docs/camera-watch-contract.md#L121-L157)，不等于批准接入真实摄像头、自动化事件或 NAS。以下为最终快照的检查结果；后面的记录是各轮历史证据。
 

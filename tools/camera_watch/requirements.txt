@@ -3,3 +3,4 @@
 # local development/testing of tools/camera_watch.
 numpy==2.5.5
 opencv-python-headless==5.1.0.95
+PyYAML==6.0.5

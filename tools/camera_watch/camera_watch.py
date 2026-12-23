@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -38,7 +39,7 @@ import sys
 import time
 import urllib.parse
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -74,6 +75,12 @@ from .roi_store import (
     ConfigCorruptError,
     RoiStore,
     RoiStoreError,
+)
+from .settings import (
+    SettingsError,
+    WatchConfig,
+    load_settings,
+    validate_source_syntax,
 )
 
 SSIM_MAX_SIDE = 384
@@ -348,6 +355,7 @@ def assess_motion(
     thresholds: MotionThresholds | None = None,
     *,
     exclude_rois: Sequence[Any] | None = None,
+    background_mask_margin: float = 0.01,
 ) -> MotionAssessment:
     """Estimate background camera motion between reference and current frames.
 
@@ -360,6 +368,13 @@ def assess_motion(
     """
 
     thresholds = thresholds or MotionThresholds()
+    if (
+        isinstance(background_mask_margin, bool)
+        or not isinstance(background_mask_margin, (int, float))
+        or not math.isfinite(float(background_mask_margin))
+        or not (0.0 <= float(background_mask_margin) <= 0.5)
+    ):
+        raise ValueError("background_mask_margin must be within [0, 0.5]")
     try:
         ssim = structural_similarity(reference, current)
     except (ValueError, cv2.error):
@@ -388,7 +403,9 @@ def assess_motion(
         ssim = 0.0
     diagonal = math.hypot(float(width), float(height))
     try:
-        mask = _feature_mask((height, width), exclude_rois, 0.01)
+        mask = _feature_mask(
+            (height, width), exclude_rois, float(background_mask_margin)
+        )
         orb = cv2.ORB_create(nfeatures=int(thresholds.max_features))
         keypoints_ref, descriptors_ref = orb.detectAndCompute(gray_ref, mask)
         keypoints_cur, descriptors_cur = orb.detectAndCompute(gray_cur, mask)
@@ -733,92 +750,6 @@ class ReferenceFrame:
 
 
 @dataclass
-class WatchConfig:
-    suspect_confirmations: int = 3
-    auto_calibrate: bool = False
-    calibration_cooldown_seconds: float = 300.0
-    max_calibration_attempts: int = 3
-    frame_buffer_size: int = 5
-    min_calibration_frames: int = 3
-    calibration_sample_max_age_seconds: float = 600.0
-    dry_run: bool = False
-    thresholds: MotionThresholds = field(default_factory=MotionThresholds)
-    calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
-    min_frame_mean: float = 8.0
-    max_frame_mean: float = 247.0
-    min_frame_std: float = 8.0
-    min_frame_sharpness: float = 5.0
-    duplicate_ssim_threshold: float = 0.999
-    background_mask_margin: float = 0.01
-
-    def validate(self) -> None:
-        if (
-            isinstance(self.suspect_confirmations, bool)
-            or not isinstance(self.suspect_confirmations, int)
-            or self.suspect_confirmations < 1
-        ):
-            raise ValueError("suspect_confirmations must be a positive integer")
-        if not math.isfinite(self.calibration_cooldown_seconds) or (
-            self.calibration_cooldown_seconds < 0
-        ):
-            raise ValueError("calibration_cooldown_seconds must be finite and >= 0")
-        if (
-            isinstance(self.max_calibration_attempts, bool)
-            or not isinstance(self.max_calibration_attempts, int)
-            or self.max_calibration_attempts < 0
-        ):
-            raise ValueError("max_calibration_attempts must be a non-negative integer")
-        if (
-            isinstance(self.frame_buffer_size, bool)
-            or not isinstance(self.frame_buffer_size, int)
-            or self.frame_buffer_size < 1
-        ):
-            raise ValueError("frame_buffer_size must be a positive integer")
-        if (
-            isinstance(self.min_calibration_frames, bool)
-            or not isinstance(self.min_calibration_frames, int)
-            or self.min_calibration_frames < 1
-        ):
-            raise ValueError("min_calibration_frames must be a positive integer")
-        if self.min_calibration_frames > self.frame_buffer_size:
-            raise ValueError(
-                "min_calibration_frames must not exceed frame_buffer_size"
-            )
-        if (
-            not math.isfinite(self.calibration_sample_max_age_seconds)
-            or self.calibration_sample_max_age_seconds <= 0
-        ):
-            raise ValueError(
-                "calibration_sample_max_age_seconds must be finite and positive"
-            )
-        for name in (
-            "min_frame_mean",
-            "max_frame_mean",
-            "min_frame_std",
-            "min_frame_sharpness",
-        ):
-            value = getattr(self, name)
-            if not math.isfinite(value) or value < 0:
-                raise ValueError(f"{name} must be finite and non-negative")
-        if self.min_frame_mean >= self.max_frame_mean:
-            raise ValueError("min_frame_mean must be below max_frame_mean")
-        if not math.isfinite(self.duplicate_ssim_threshold) or not (
-            0.0 < self.duplicate_ssim_threshold <= 1.0
-        ):
-            raise ValueError("duplicate_ssim_threshold must be within (0, 1]")
-        if not math.isfinite(self.background_mask_margin) or not (
-            0.0 <= self.background_mask_margin <= 0.5
-        ):
-            raise ValueError("background_mask_margin must be within [0, 0.5]")
-        self.thresholds.validate()
-        self.calibration.validate()
-        if self.min_calibration_frames < self.calibration.min_consensus:
-            raise ValueError(
-                "min_calibration_frames must be at least calibration.min_consensus"
-            )
-
-
-@dataclass
 class WatchResult:
     state: WatchState
     action: str
@@ -1065,12 +996,26 @@ class CameraWatcher:
             usable, _reason = self._reference_quality[index]
             if not usable:
                 continue
-            assessment = assess_motion(
-                reference.image,
-                frame,
-                self.config.thresholds,
-                exclude_rois=exclude,
-            )
+            parameters = inspect.signature(assess_motion).parameters
+            if "background_mask_margin" in parameters or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            ):
+                assessment = assess_motion(
+                    reference.image,
+                    frame,
+                    self.config.thresholds,
+                    exclude_rois=exclude,
+                    background_mask_margin=self.config.background_mask_margin,
+                )
+            else:
+                # Compatibility with older monkeypatched assessments.
+                assessment = assess_motion(
+                    reference.image,
+                    frame,
+                    self.config.thresholds,
+                    exclude_rois=exclude,
+                )
             assessment.reference_index = index
             attempts.append(assessment)
         if not attempts:
@@ -1688,7 +1633,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "optionally trigger re-calibration. Local prototype."
         ),
     )
-    parser.add_argument("--source", required=True, help="video file path or RTSP URL")
+    parser.add_argument("--source", help="video file path or RTSP URL")
     parser.add_argument("--store", help="calibration config JSON")
     parser.add_argument(
         "--reference",
@@ -1697,8 +1642,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="clean reference image (repeatable); defaults to the store reference",
     )
     parser.add_argument("--reference-dir", help="directory for new reference frames")
-    parser.add_argument("--camera-id", default="camera-1")
-    parser.add_argument("--interval", type=float, default=1.0)
+    parser.add_argument("--camera-id")
+    parser.add_argument("--interval", type=float)
     parser.add_argument("--once", action="store_true", help="process one frame and exit")
     parser.add_argument(
         "--dry-run", action="store_true", help="no config writes and no API calls"
@@ -1707,25 +1652,25 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-url", default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--api-key-env", default=None)
-    parser.add_argument("--timeout", type=float, default=30.0)
-    parser.add_argument("--max-retries", type=int, default=2)
-    parser.add_argument("--max-response-bytes", type=int, default=1_048_576)
+    parser.add_argument("--timeout", type=float)
+    parser.add_argument("--max-retries", type=int)
+    parser.add_argument("--max-response-bytes", type=int)
     parser.add_argument(
         "--max-in-flight",
         type=int,
-        default=1,
         help="maximum concurrent API transport workers (1-16)",
     )
-    parser.add_argument("--grid", default="4")
-    parser.add_argument("--min-confidence", type=float, default=0.7)
-    parser.add_argument("--min-consensus", type=int, default=2)
-    parser.add_argument("--min-iou", type=float, default=0.5)
-    parser.add_argument("--max-frames", type=int, default=5)
-    parser.add_argument("--suspect-confirmations", type=int, default=3)
-    parser.add_argument("--cooldown", type=float, default=300.0)
-    parser.add_argument("--max-attempts", type=int, default=3)
-    parser.add_argument("--min-calibration-frames", type=int, default=3)
-    parser.add_argument("--reconnect-attempts", type=int, default=2)
+    parser.add_argument("--grid")
+    parser.add_argument("--min-confidence", type=float)
+    parser.add_argument("--min-consensus", type=int)
+    parser.add_argument("--min-iou", type=float)
+    parser.add_argument("--max-frames", type=int)
+    parser.add_argument("--suspect-confirmations", type=int)
+    parser.add_argument("--cooldown", type=float)
+    parser.add_argument("--max-attempts", type=int)
+    parser.add_argument("--min-calibration-frames", type=int)
+    parser.add_argument("--reconnect-attempts", type=int)
+    parser.add_argument("--config", help="YAML settings file (CLI values override it)")
     return parser
 
 
@@ -1734,11 +1679,11 @@ def _error_summary(reason: str, message: str) -> dict[str, Any]:
 
 
 def _load_references(
-    args: argparse.Namespace, store: RoiStore | None
+    reference_paths: Sequence[str] | None, store: RoiStore | None
 ) -> list[ReferenceFrame]:
-    if args.reference:
+    if reference_paths:
         references: list[ReferenceFrame] = []
-        for image_path in args.reference:
+        for image_path in reference_paths:
             image = load_image_file(image_path)
             try:
                 digest = sha256_file(image_path)
@@ -1806,10 +1751,78 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.interval < 0 or not math.isfinite(args.interval):
+        api_overrides: dict[str, Any] = {}
+        for cli_name, field_name in (
+            ("api_url", "url"),
+            ("model", "model"),
+            ("api_key_env", "api_key_env"),
+            ("timeout", "timeout"),
+            ("max_retries", "max_retries"),
+            ("max_response_bytes", "max_response_bytes"),
+            ("max_in_flight", "max_in_flight_requests"),
+        ):
+            value = getattr(args, cli_name)
+            if value is not None:
+                api_overrides[field_name] = value
+        settings = load_settings(
+            args.config,
+            resolve_source=args.source is None,
+            api_overrides=api_overrides,
+            validate_api=False,
+        )
+        source = args.source if args.source is not None else settings.source
+        if not source or not source.strip():
+            _print_line(
+                _error_summary("missing_source", "--source or config.source is required")
+            )
+            return 1
+        try:
+            source = validate_source_syntax(source)
+        except SettingsError as exc:
+            _print_line(_error_summary("invalid_input", str(exc)))
+            return 1
+        store_path = args.store if args.store is not None else settings.store
+        if args.store is not None and not args.store.strip():
+            _print_line(_error_summary("invalid_input", "--store must not be empty"))
+            return 1
+        reference_dir = (
+            args.reference_dir
+            if args.reference_dir is not None
+            else settings.reference_dir
+        )
+        if args.reference_dir is not None and not args.reference_dir.strip():
+            _print_line(
+                _error_summary("invalid_input", "--reference-dir must not be empty")
+            )
+            return 1
+        camera_id = args.camera_id if args.camera_id is not None else settings.camera_id
+        if not camera_id.strip():
+            _print_line(
+                _error_summary("invalid_input", "--camera-id must not be empty")
+            )
+            return 1
+        interval = args.interval if args.interval is not None else settings.interval
+        once = bool(args.once or settings.once)
+        dry_run = bool(args.dry_run or settings.dry_run)
+        reconnect_attempts = (
+            args.reconnect_attempts
+            if args.reconnect_attempts is not None
+            else settings.reconnect_attempts
+        )
+        reference_paths = (
+            list(args.reference) if args.reference is not None else settings.references
+        )
+        if any(
+            not isinstance(item, str) or not item.strip() for item in reference_paths
+        ):
+            _print_line(
+                _error_summary("invalid_input", "--reference paths must not be empty")
+            )
+            return 1
+        if interval < 0 or not math.isfinite(interval):
             _print_line(_error_summary("invalid_input", "--interval must be finite and >= 0"))
             return 1
-        if not (0 <= args.reconnect_attempts <= 10):
+        if not (0 <= reconnect_attempts <= 10):
             _print_line(
                 _error_summary(
                     "invalid_input",
@@ -1817,14 +1830,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 1
-        if not args.reference and not args.store:
+        if not reference_paths and not store_path:
             _print_line(_error_summary("invalid_input", "--store or --reference is required"))
             return 1
-        if (
-            args.auto_calibrate
-            and not args.dry_run
-            and not args.store
-        ):
+        auto_calibrate = bool(args.auto_calibrate or settings.watch.auto_calibrate)
+        if auto_calibrate and not dry_run and not store_path:
             _print_line(
                 _error_summary(
                     "invalid_input",
@@ -1832,55 +1842,79 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 1
+
+        calibration_overrides: dict[str, Any] = {}
+        for cli_name, field_name in (
+            ("grid", "grid"),
+            ("min_confidence", "min_confidence"),
+            ("min_consensus", "min_consensus"),
+            ("min_iou", "min_iou"),
+            ("max_frames", "max_frames"),
+        ):
+            value = getattr(args, cli_name)
+            if value is not None:
+                calibration_overrides[field_name] = value
+        calibration = (
+            replace(settings.calibration, **calibration_overrides)
+            if calibration_overrides
+            else settings.calibration
+        )
+        try:
+            calibration.validate()
+        except (CalibrationError, ValueError) as exc:
+            raise SettingsError(str(exc)) from None
+
+        watch_overrides: dict[str, Any] = {
+            "calibration": calibration,
+            "auto_calibrate": auto_calibrate,
+            "dry_run": dry_run,
+        }
+        watch_cli_fields = (
+            ("suspect_confirmations", "suspect_confirmations"),
+            ("cooldown", "calibration_cooldown_seconds"),
+            ("max_attempts", "max_calibration_attempts"),
+        )
+        for cli_name, field_name in watch_cli_fields:
+            value = getattr(args, cli_name)
+            if value is not None:
+                watch_overrides[field_name] = value
+        if args.min_calibration_frames is not None:
+            watch_overrides["min_calibration_frames"] = args.min_calibration_frames
+            if args.min_calibration_frames > settings.watch.frame_buffer_size:
+                watch_overrides["frame_buffer_size"] = args.min_calibration_frames
+        config = replace(settings.watch, **watch_overrides)
+        try:
+            config.validate()
+        except (CalibrationError, ValueError) as exc:
+            raise SettingsError(str(exc)) from None
+
         store = (
             RoiStore(
-                args.store,
-                camera_id=args.camera_id,
-                reference_dir=args.reference_dir,
+                store_path,
+                camera_id=camera_id,
+                reference_dir=reference_dir,
+                limits=settings.calibration.limits,
             )
-            if args.store
+            if store_path
             else None
         )
-        references = _load_references(args, store)
+        references = _load_references(reference_paths, store)
         client = None
-        if args.auto_calibrate and not args.dry_run:
-            api_config = VisionApiConfig.from_env(
-                url=args.api_url,
-                model=args.model,
-                api_key_env=args.api_key_env,
-                timeout=args.timeout,
-                max_retries=args.max_retries,
-                max_response_bytes=args.max_response_bytes,
-                max_in_flight_requests=args.max_in_flight,
-            )
-            client = VisionApiClient(api_config)
-        config = WatchConfig(
-            suspect_confirmations=args.suspect_confirmations,
-            auto_calibrate=bool(args.auto_calibrate),
-            calibration_cooldown_seconds=args.cooldown,
-            max_calibration_attempts=args.max_attempts,
-            frame_buffer_size=max(5, args.min_calibration_frames),
-            min_calibration_frames=args.min_calibration_frames,
-            dry_run=bool(args.dry_run),
-            calibration=CalibrationConfig(
-                grid=args.grid,
-                min_confidence=args.min_confidence,
-                min_consensus=args.min_consensus,
-                min_iou=args.min_iou,
-                max_frames=args.max_frames,
-            ),
-        )
+        if auto_calibrate and not dry_run:
+            # Final effective API validation happens only when the API is
+            # actually used (merged defaults/env/YAML/CLI).
+            client = VisionApiClient(settings.api)
         watcher = CameraWatcher(
             references=references, store=store, client=client, config=config
         )
-        network = _is_network_source(args.source)
-        capture = _open_capture_safely(args.source)
+        network = _is_network_source(source)
+        capture = _open_capture_safely(source)
         if not capture.isOpened():
             _release_capture_safely(capture, network=network)
             _print_line(_error_summary("source_unavailable", "video source could not be opened"))
             return 1
         frames_read = 0
-        reconnect_left = args.reconnect_attempts if network else 0
+        reconnect_left = reconnect_attempts if network else 0
         try:
             while True:
                 ok, frame = _read_capture_safely(capture, network=network)
@@ -1892,9 +1926,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if network and reconnect_left > 0:
                         reconnect_left -= 1
                         _release_capture_safely(capture, network=network)
-                        if args.interval > 0:
-                            time.sleep(args.interval)
-                        capture = _open_capture_safely(args.source)
+                        if interval > 0:
+                            time.sleep(interval)
+                        capture = _open_capture_safely(source)
                         if capture.isOpened():
                             continue
                     if network:
@@ -1909,12 +1943,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 frames_read += 1
                 result = watcher.process_frame(frame)
                 payload = result.to_dict(include_reference_attempts=False)
-                payload["source"] = redact_source(args.source)
+                payload["source"] = redact_source(source)
                 _print_line(payload)
-                if args.once:
+                if once:
                     break
-                if args.interval > 0:
-                    time.sleep(args.interval)
+                if interval > 0:
+                    time.sleep(interval)
         finally:
             _release_capture_safely(capture, network=network)
         if frames_read == 0:
@@ -1924,6 +1958,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 0
     except (ConfigCorruptError, RoiStoreError) as exc:
+        _print_line(_error_summary("config_error", str(exc)))
+        return 1
+    except SettingsError as exc:
         _print_line(_error_summary("config_error", str(exc)))
         return 1
     except (CalibrationError, VisionApiError) as exc:

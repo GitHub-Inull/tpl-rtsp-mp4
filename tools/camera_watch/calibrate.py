@@ -14,7 +14,7 @@ import json
 import math
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -41,6 +41,14 @@ from .roi_store import (
     ReferenceFrameError,
     RoiStore,
     RoiStoreError,
+)
+from .settings import (
+    CalibrationConfig,
+    CalibrationError,
+    CalibrationInputError,
+    CalibrationParseError,
+    SettingsError,
+    load_settings,
 )
 
 MAX_RESPONSE_TEXT_CHARS = 1_048_576
@@ -87,18 +95,6 @@ def _json_float(text: str) -> float:
     if not math.isfinite(value):
         raise _JsonLimitError()
     return value
-
-
-class CalibrationError(ValueError):
-    """Base class for calibration input/parse errors."""
-
-
-class CalibrationInputError(CalibrationError):
-    pass
-
-
-class CalibrationParseError(CalibrationError):
-    pass
 
 
 # --------------------------------------------------------------------------- grid
@@ -659,47 +655,6 @@ class CalibrationRunResult:
 
 
 @dataclass
-class CalibrationConfig:
-    grid: "int | str | GridSpec" = 4
-    min_confidence: float = 0.7
-    min_consensus: int = 2
-    min_iou: float = 0.5
-    max_frames: int = 5
-    limits: RoiLimits = DEFAULT_ROI_LIMITS
-    deduplicate_frames: bool = True
-    duplicate_mean_abs_threshold: float = 0.25
-
-    def validate(self) -> None:
-        GridSpec.from_value(self.grid)
-        if not math.isfinite(self.min_confidence) or not (
-            0.0 <= self.min_confidence <= 1.0
-        ):
-            raise CalibrationInputError("min_confidence must be within [0, 1]")
-        if (
-            isinstance(self.min_consensus, bool)
-            or not isinstance(self.min_consensus, int)
-            or self.min_consensus < 1
-        ):
-            raise CalibrationInputError("min_consensus must be a positive integer")
-        if not math.isfinite(self.min_iou) or not (0.0 < self.min_iou <= 1.0):
-            raise CalibrationInputError("min_iou must be within (0, 1]")
-        if isinstance(self.max_frames, bool) or not isinstance(self.max_frames, int) or self.max_frames < 1:
-            raise CalibrationInputError("max_frames must be a positive integer")
-        if self.max_frames > 10:
-            raise CalibrationInputError("max_frames above 10 is not supported")
-        if self.min_consensus > self.max_frames:
-            raise CalibrationInputError(
-                "min_consensus must not exceed max_frames"
-            )
-        if not math.isfinite(self.duplicate_mean_abs_threshold) or (
-            self.duplicate_mean_abs_threshold < 0
-        ):
-            raise CalibrationInputError(
-                "duplicate_mean_abs_threshold must be finite and >= 0"
-            )
-
-
-@dataclass
 class CalibrationFrame:
     image: np.ndarray
     lighting: str = "unknown"
@@ -977,35 +932,35 @@ def _build_parser() -> argparse.ArgumentParser:
             "exit 0=accepted, 2=pending (needs review), 1=error."
         ),
     )
-    parser.add_argument("--images", nargs="+", required=True, help="clean reference frames")
+    parser.add_argument("--images", nargs="+", help="clean reference frames")
     parser.add_argument("--store", help="calibration config JSON (required unless --dry-run)")
     parser.add_argument("--reference-dir", help="directory for clean reference frames")
-    parser.add_argument("--camera-id", default="camera-1")
+    parser.add_argument("--camera-id")
     parser.add_argument("--api-url", help="OpenAI-compatible chat-completions URL")
     parser.add_argument("--model", help="vision model name")
     parser.add_argument("--api-key-env", help="environment variable holding the API key")
-    parser.add_argument("--grid", default="4", help="grid size: 4 (4x4) or 5 (5x5)")
-    parser.add_argument("--min-confidence", type=float, default=0.7)
-    parser.add_argument("--min-consensus", type=int, default=2)
-    parser.add_argument("--min-iou", type=float, default=0.5)
-    parser.add_argument("--max-frames", type=int, default=5)
-    parser.add_argument("--timeout", type=float, default=30.0)
-    parser.add_argument("--max-retries", type=int, default=2)
-    parser.add_argument("--max-response-bytes", type=int, default=1_048_576)
+    parser.add_argument("--grid", help="grid size: 4 (4x4) or 5 (5x5)")
+    parser.add_argument("--min-confidence", type=float)
+    parser.add_argument("--min-consensus", type=int)
+    parser.add_argument("--min-iou", type=float)
+    parser.add_argument("--max-frames", type=int)
+    parser.add_argument("--timeout", type=float)
+    parser.add_argument("--max-retries", type=int)
+    parser.add_argument("--max-response-bytes", type=int)
     parser.add_argument(
         "--max-in-flight",
         type=int,
-        default=1,
         help="maximum concurrent API transport workers (1-16)",
     )
-    parser.add_argument("--operator", default="manual")
-    parser.add_argument("--notes", default="")
+    parser.add_argument("--operator")
+    parser.add_argument("--notes")
     parser.add_argument(
         "--lighting",
         nargs="+",
         help="optional lighting label per image (e.g. day night)",
     )
     parser.add_argument("--dry-run", action="store_true", help="do not write config or references")
+    parser.add_argument("--config", help="YAML settings file (CLI values override it)")
     return parser
 
 
@@ -1021,49 +976,130 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
-        if not args.dry_run and not args.store:
+        api_overrides: dict[str, Any] = {}
+        for cli_name, field_name in (
+            ("api_url", "url"),
+            ("model", "model"),
+            ("api_key_env", "api_key_env"),
+            ("timeout", "timeout"),
+            ("max_retries", "max_retries"),
+            ("max_response_bytes", "max_response_bytes"),
+            ("max_in_flight", "max_in_flight_requests"),
+        ):
+            value = getattr(args, cli_name)
+            if value is not None:
+                api_overrides[field_name] = value
+        settings = load_settings(
+            args.config,
+            resolve_source=False,
+            api_overrides=api_overrides,
+            validate_api=True,
+            validate_lighting_pair=False,
+        )
+        dry_run = bool(args.dry_run or settings.dry_run)
+        images = list(args.images) if args.images is not None else list(settings.images)
+        if any(not isinstance(item, str) or not item.strip() for item in images):
+            _print_summary(
+                _error_summary("invalid_input", "--images paths must not be empty")
+            )
+            return 1
+        if not images:
+            _print_summary(
+                _error_summary("missing_images", "--images or config.images is required")
+            )
+            return 1
+        store_path = args.store if args.store is not None else settings.store
+        if args.store is not None and not args.store.strip():
+            _print_summary(
+                _error_summary("invalid_input", "--store must not be empty")
+            )
+            return 1
+        reference_dir = (
+            args.reference_dir
+            if args.reference_dir is not None
+            else settings.reference_dir
+        )
+        if args.reference_dir is not None and not args.reference_dir.strip():
+            _print_summary(
+                _error_summary("invalid_input", "--reference-dir must not be empty")
+            )
+            return 1
+        camera_id = args.camera_id if args.camera_id is not None else settings.camera_id
+        operator = args.operator if args.operator is not None else settings.operator
+        notes = args.notes if args.notes is not None else settings.notes
+        if not camera_id.strip():
+            _print_summary(
+                _error_summary("invalid_input", "--camera-id must not be empty")
+            )
+            return 1
+        if not operator.strip():
+            _print_summary(
+                _error_summary("invalid_input", "--operator must not be empty")
+            )
+            return 1
+        if not dry_run and not store_path:
             _print_summary(_error_summary("missing_store", "--store is required unless --dry-run"))
             return 1
-        if args.lighting is not None and len(args.lighting) != len(args.images):
+        lighting = (
+            list(args.lighting) if args.lighting is not None else list(settings.lighting)
+        )
+        if any(not isinstance(label, str) or not label.strip() for label in lighting):
             _print_summary(
-                _error_summary("invalid_input", "--lighting must match --images in count")
+                _error_summary("invalid_input", "--lighting labels must not be empty")
+            )
+            return 1
+        if lighting and len(lighting) != len(images):
+            _print_summary(
+                _error_summary(
+                    "invalid_input", "--lighting must match --images in count"
+                )
             )
             return 1
         frames: list[CalibrationFrame] = []
-        for index, image_path in enumerate(args.images):
+        for index, image_path in enumerate(images):
             image = load_image_file(image_path)
-            lighting = args.lighting[index] if args.lighting else "unknown"
-            frames.append(CalibrationFrame(image=image, lighting=lighting, name=image_path))
-        config = CalibrationConfig(
-            grid=args.grid,
-            min_confidence=args.min_confidence,
-            min_consensus=args.min_consensus,
-            min_iou=args.min_iou,
-            max_frames=args.max_frames,
+            frame_lighting = lighting[index] if lighting else "unknown"
+            frames.append(
+                CalibrationFrame(image=image, lighting=frame_lighting, name=image_path)
+            )
+
+        calibration_overrides: dict[str, Any] = {}
+        for cli_name, field_name in (
+            ("grid", "grid"),
+            ("min_confidence", "min_confidence"),
+            ("min_consensus", "min_consensus"),
+            ("min_iou", "min_iou"),
+            ("max_frames", "max_frames"),
+        ):
+            value = getattr(args, cli_name)
+            if value is not None:
+                calibration_overrides[field_name] = value
+        config = (
+            replace(settings.calibration, **calibration_overrides)
+            if calibration_overrides
+            else settings.calibration
         )
-        config.validate()
-        api_config = VisionApiConfig.from_env(
-            url=args.api_url,
-            model=args.model,
-            api_key_env=args.api_key_env,
-            timeout=args.timeout,
-            max_retries=args.max_retries,
-            max_response_bytes=args.max_response_bytes,
-            max_in_flight_requests=args.max_in_flight,
-        )
-        # dry-run still validates URL/model/timeouts by constructing the
-        # client, but never calls chat() (so no API key/network is used).
-        client = VisionApiClient(api_config)
+        try:
+            config.validate()
+        except (CalibrationError, ValueError) as exc:
+            raise SettingsError(str(exc)) from None
+
+        # Effective API config was merged (defaults/env/YAML/CLI) and validated
+        # by load_settings before reaching this point.
+        # dry-run still constructs the client to validate URL/model/timeouts,
+        # but never calls chat() (so no API key/network is used).
+        client = VisionApiClient(settings.api)
         store = (
             RoiStore(
-                args.store,
-                camera_id=args.camera_id,
-                reference_dir=args.reference_dir,
+                store_path,
+                camera_id=camera_id,
+                reference_dir=reference_dir,
+                limits=settings.calibration.limits,
             )
-            if args.store
+            if store_path
             else None
         )
-        if args.dry_run and store is not None and store.exists():
+        if dry_run and store is not None and store.exists():
             # Validate the existing config without writing to it.
             store.load()
         result = calibrate_and_save(
@@ -1071,15 +1107,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             client,
             store=store,
             config=config,
-            operator=args.operator,
-            notes=args.notes,
-            dry_run=args.dry_run,
+            operator=operator,
+            notes=notes,
+            dry_run=dry_run,
         )
         payload = result.to_dict()
-        payload["dry_run"] = bool(args.dry_run)
+        payload["dry_run"] = bool(dry_run)
         payload["generated_at"] = iso_utc(utc_now())
-        if args.store and not args.dry_run:
-            payload["store"] = str(Path(args.store))
+        if store_path and not dry_run:
+            payload["store"] = str(Path(store_path))
         _print_summary(payload)
         if result.status == "accepted":
             return 0
@@ -1088,6 +1124,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except MissingApiKeyError as exc:
         _print_summary(_error_summary("missing_api_key", str(exc)))
+        return 1
+    except SettingsError as exc:
+        _print_summary(_error_summary("config_error", str(exc)))
         return 1
     except (CalibrationError, VisionApiError, RoiStoreError) as exc:
         _print_summary(_error_summary("error", str(exc)))

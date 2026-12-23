@@ -235,6 +235,28 @@ python -m tools.camera_watch.camera_watch \
 - 单进程、循环退出可控（KeyboardInterrupt 正常退出）；API/配置错误不能导致未捕获崩溃。
 - 参考帧可从 store 加载，也可由命令行提供；显式参考与 store canonical 不一致时只进入检测模式（输出空 ROI/`roi_valid=false`），不得重锚或写配置。
 
+### 7.3 配置文件
+
+- 提供用户可编辑的 YAML 配置文件（示例：`tools/camera_watch/config.example.yaml`）；`camera_watch` 和 `calibrate` 都支持 `--config <path>`。**无 `--config` 时保持当前默认值/CLI 行为**。
+- 配置优先级：默认值 < 配置文件 < 显式 CLI 参数；未在配置/CLI 指定的值使用现有 dataclass 默认值。两种 CLI 都应能用同一份配置。
+- 所有可调参数必须能从配置文件修改，至少覆盖：
+  - 顶层操作项：`camera_id`、`store`、`reference_dir`、`references`、`source`、`images`、`lighting`、`interval`、`once`、`dry_run`、`reconnect_attempts`、`operator`、`notes`；
+  - `watch`：所有 `WatchConfig` 字段（除 `calibration`/`dry_run` 由顶层管理）及 `thresholds` 下所有 `MotionThresholds` 字段；
+  - `calibration`：所有 `CalibrationConfig` 字段，含 `limits` 下所有 `RoiLimits` 字段；
+  - `api`：所有 `VisionApiConfig` 字段。
+- **配置文件中不得出现 API Key 实际值**；只配置 `api.api_key_env`（环境变量名）。参考 `source` 可配置为 `env:VAR` 或 `${VAR}`，从环境变量读取，避免把 RTSP 凭据写入配置文件；示例配置应说明这一点。
+- 配置路径解析：配置里的相对路径（`store`、`reference_dir`、`references`、`images`、本地文件 `source`）相对于配置文件所在目录解析；显式 CLI 路径仍相对于当前工作目录。RTSP/HTTP URL 不当作路径。
+- 配置校验必须严格：未知键/未知 section、错误类型、越界/非有限数值、无效阈值/ROI limits 应报明确、**不含凭据/完整配置值**的错误；不得静默忽略拼写错误。YAML alias、显式非映射 section（如 `watch: null`/`api: null`）、过大/过深结构和转换溢出必须拒绝；公共错误不得保留/显示原始 YAML 异常文本。
+- 所有暴露参数必须实际生效：`watch.background_mask_margin` 必须传给实际背景掩码；`lighting` 列表必须与 `images` 等长并生效。阈值/帧质量/API 必须校验物理范围与内部关系（ratio、max_features、occupied cells、亮度、端口、`api_key_env` 标识符等）。
+- 最终 API 组合校验必须在合并“默认/env/YAML/CLI”之后、实际使用 API 时进行（watch 仅 auto_calibrate 且非 dry_run；calibrate 始终）；无 API 使用时不校验未使用的 API env，错误 env 默认值必须能被合法 CLI 覆盖；最终无效值仍明确拒绝。
+- `api.api_key_env` 只允许合法环境变量名；错误消息不得回显其值或字段内容（即使它恰好是合法标识符）。`_api_key` 缺失错误也不得回显环境变量名。
+- 配置解析失败不得回显 YAML 内容片段（可能含凭据），并使用 `from None` 去除不可信底层异常链。
+- CLI 显式参数覆盖配置值；布尔开关只提供 `--once`/`--dry-run`/`--auto-calibrate` 等 true 覆盖（必要时可增加 `--no-*`，但必须文档化）。配置里的 `images`/`source` 可作为对应 CLI 的输入，CLI 仍可覆盖。
+- 配置/示例文件不得包含真实 API Key、真实 RTSP 凭据或私有参考图片路径；示例使用占位值。`source` 的 RTSP 凭据仍需脱敏，遵循本节安全要求。
+- 新增 `PyYAML` 到原型依赖（`requirements-dev.txt` 已有；`tools/camera_watch/requirements.txt` 补充），不加入 NAS 运行时的 `requirements.txt`。
+- 测试：加载示例配置、默认配置、未知键/类型/越界拒绝、路径相对解析、`env:` 源展开、CLI 覆盖优先级、两种 CLI 能用同一配置；不得读取真实凭据或发起网络。
+- README 必须说明配置文件位置/字段、优先级、路径解析、环境变量、敏感信息和 CLI 覆盖规则。
+
 ## 8. 测试要求
 
 必须新增并运行：
@@ -243,6 +265,7 @@ python -m tools.camera_watch.camera_watch \
 - `tests/test_vision_roi_store.py`：版本递增、history、rollback 新版本、原子写入、损坏配置、ROI 校验、参考帧保存/hash。
 - `tests/test_vision_calibrate.py`：网格标签/ROI 映射、JSON（含 code fence）解析、cells 与 boxes、非法输入、多帧共识、置信度 accepted/pending、API 错误、参考帧保存；API 必须 mock。
 - `tests/test_vision_camera_watch.py`：合成参考图的小位移（投影但不改 canonical 参考/配置）、大位移/旋转（invalid）、连续 suspect、稳定帧、光照变化几何稳定、无可靠特征、状态机、自动重标定只收失效后同一姿态且健康的帧、黑/冻/断流不触发、冷却/成功防风暴、API 失败转 pending、非 canonical 检测模式输出空 ROI；并覆盖 H3b/H4b/H6b/H7b 回归。
+- `tests/test_vision_settings.py`：YAML 配置加载、示例配置、默认值、未知键/错误类型/越界、相对路径解析、环境变量 `source`、CLI 覆盖优先级、两种 CLI 共用配置、敏感值不回显。
 - 不得依赖真实摄像头、真实 API、真实时间或网络。
 - 测试必须能在仓库 `.venv` 中运行；运行方式写进 README。
 - 现有测试继续通过（排除已知私有 `truenas-custom-app.yml` 用例时按既有规则）。

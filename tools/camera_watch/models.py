@@ -17,6 +17,13 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 
+def _finite_number(value: Any) -> bool:
+    try:
+        return isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 class RoiValidationError(ValueError):
     """Raised when an ROI, a homography or a warped ROI is not acceptable."""
 
@@ -37,6 +44,41 @@ class RoiLimits:
     max_bed_door_iou: float = 0.2
     warp_min_aspect_change: float = 0.25
     warp_max_aspect_change: float = 4.0
+
+    def validate_schema(self) -> None:
+        """Validate types and single-field ranges (no cross-field rules)."""
+
+        for item in fields(self):
+            value = getattr(self, item.name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"ROI limit {item.name} must be numeric")
+            if not _finite_number(value) or value < 0:
+                raise ValueError(
+                    f"ROI limit {item.name} must be finite and non-negative"
+                )
+        for name in (
+            "bed_min_area",
+            "bed_max_area",
+            "door_min_area",
+            "door_max_area",
+        ):
+            if getattr(self, name) > 1.0:
+                raise ValueError(f"ROI limit {name} must be within [0, 1]")
+        if not (0.0 <= self.max_bed_door_iou <= 1.0):
+            raise ValueError("max_bed_door_iou must be within [0, 1]")
+        if self.warp_min_aspect_change <= 0 or self.warp_max_aspect_change <= 0:
+            raise ValueError("warp aspect limits must be positive")
+
+    def validate(self) -> None:
+        """Full validation, including cross-field area/aspect ordering."""
+
+        self.validate_schema()
+        if not (0.0 <= self.bed_min_area < self.bed_max_area <= 1.0):
+            raise ValueError("bed area limits must satisfy 0 <= min < max <= 1")
+        if not (0.0 <= self.door_min_area < self.door_max_area <= 1.0):
+            raise ValueError("door area limits must satisfy 0 <= min < max <= 1")
+        if not (0.0 < self.warp_min_aspect_change < self.warp_max_aspect_change):
+            raise ValueError("warp aspect limits must satisfy 0 < min < max")
 
 
 DEFAULT_ROI_LIMITS = RoiLimits()
@@ -391,21 +433,50 @@ class MotionThresholds:
     occupied_grid_rows: int = 3
     occupied_grid_cols: int = 3
 
-    def validate(self) -> None:
-        """Reject non-finite, negative or internally inconsistent thresholds."""
+    def validate_schema(self) -> None:
+        """Validate types and single-field ranges (no cross-field rules)."""
 
         for item in fields(self):
             value = getattr(self, item.name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"threshold {item.name} must be numeric")
-            if not math.isfinite(float(value)) or value < 0:
+            if not _finite_number(value) or value < 0:
                 raise ValueError(
                     f"threshold {item.name} must be finite and non-negative"
                 )
-        if not (0.0 < self.small_min_scale < self.small_max_scale):
-            raise ValueError("small scale thresholds are inconsistent")
-        if not (0.0 < self.large_min_scale < self.large_max_scale):
-            raise ValueError("large scale thresholds are inconsistent")
+        for name in (
+            "max_features",
+            "min_good_matches",
+            "min_inliers",
+            "min_occupied_cells",
+            "occupied_grid_rows",
+            "occupied_grid_cols",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"threshold {name} must be an integer")
+        if self.max_features < 1:
+            raise ValueError("max_features must be positive")
+        if self.min_good_matches < 1:
+            raise ValueError("min_good_matches must be positive")
+        if self.min_inliers < 1:
+            raise ValueError("min_inliers must be positive")
+        if not (0.0 < self.min_inlier_ratio <= 1.0):
+            raise ValueError("min_inlier_ratio must be within (0, 1]")
+        if not (0.0 < self.ransac_threshold):
+            raise ValueError("ransac_threshold must be positive")
+        if not (0.0 < self.small_min_inlier_ratio <= 1.0):
+            raise ValueError("small_min_inlier_ratio must be within (0, 1]")
+        if not (0.0 < self.aspect_ratio_tolerance <= 1.0):
+            raise ValueError("aspect_ratio_tolerance must be within (0, 1]")
+        for name in (
+            "small_min_scale",
+            "small_max_scale",
+            "large_min_scale",
+            "large_max_scale",
+        ):
+            if getattr(self, name) <= 0.0:
+                raise ValueError(f"{name} must be positive")
         if not (0.0 < self.ratio_test < 1.0):
             raise ValueError("ratio_test must be within (0, 1)")
         if not (0.0 < self.ssim_unreliable_threshold <= 1.0):
@@ -420,6 +491,28 @@ class MotionThresholds:
             raise ValueError("min_occupied_cells must be positive")
         if not (0.0 <= self.homography_affine_tolerance <= 1.0):
             raise ValueError("homography_affine_tolerance must be within [0, 1]")
+
+    def validate(self) -> None:
+        """Full validation, including cross-field threshold relations."""
+
+        self.validate_schema()
+        if not (self.small_min_scale < self.small_max_scale):
+            raise ValueError("small scale thresholds are inconsistent")
+        if not (self.large_min_scale < self.large_max_scale):
+            raise ValueError("large scale thresholds are inconsistent")
+        if (
+            self.small_min_scale < self.large_min_scale
+            or self.small_max_scale > self.large_max_scale
+        ):
+            raise ValueError("small scale thresholds must lie within large scale bounds")
+        if self.small_max_translation > self.large_translation:
+            raise ValueError("small_max_translation must not exceed large_translation")
+        if self.small_max_rotation_deg > self.large_rotation_deg:
+            raise ValueError(
+                "small_max_rotation_deg must not exceed large_rotation_deg"
+            )
+        if self.min_occupied_cells > self.occupied_grid_rows * self.occupied_grid_cols:
+            raise ValueError("min_occupied_cells must not exceed the grid cell count")
 
 
 @dataclass

@@ -21,12 +21,14 @@ tools/camera_watch/
   calibrate.py     # 网格叠图、prompt、严格 JSON 解析、多帧共识、原始帧索引映射
   camera_watch.py  # 共同采样空间 ORB+RANSAC、仿射一致性、空间支持、SSIM、
                    # canonical ROI 投影、状态机、自动重标定采样、CLI
-  requirements.txt # numpy / opencv-python-headless（仅本地原型）
+  settings.py      # --config YAML 严格加载、Settings、CalibrationConfig/WatchConfig
+  config.example.yaml  # 可编辑示例配置（占位值、无真实凭据）
+  requirements.txt # numpy / opencv-python-headless / PyYAML（仅本地原型）
   README.md
 tests/test_vision_*.py  # 合成图像 + mock 的回归测试
 ```
 
-依赖方向：`models` 最底层；`calibrate` 依赖 `api_client`、`roi_store`、`models`；`camera_watch` 依赖以上全部。`app/` 不导入本目录，NAS 运行时依赖不变。
+依赖方向：`models` 最底层；`settings` 依赖 `models`、`api_client`；`calibrate` 依赖 `api_client`、`roi_store`、`models`、`settings`；`camera_watch` 依赖以上全部。`app/` 不导入本目录，NAS 运行时依赖不变。
 
 ## 2. 配置、canonical 参考与版本化
 
@@ -70,6 +72,42 @@ tests/test_vision_*.py  # 合成图像 + mock 的回归测试
 - `created_at` 必须是 `YYYY-MM-DDTHH:MM:SS[.ffffff]Z` 且日期合法；参考图片字节会校验 JPEG/PNG 魔数。
 - 同一路径多 writer（M5）仍是**单写者**限制：没有跨进程锁；请勿同时运行 watcher 与人工 `calibrate` 写同一 store。原子替换不等于并发事务。历史被裁剪后旧参考图片不会自动 GC。
 
+### 2.1 YAML 用户配置文件（`--config`）
+
+两个 CLI 都支持 `--config <yaml>`；不带 `--config` 时行为保持原默认值/CLI 行为。可编辑示例见 [config.example.yaml](config.example.yaml)（只含占位值，不含真实 Key/RTSP 凭据/私有路径）。
+
+**优先级**：
+
+```text
+dataclass 默认值 < 环境变量提供的 API 兼容默认值 < 配置文件 < 显式 CLI 参数
+```
+
+- 环境变量兼容层：无配置文件/配置未提供时，`api.url`/`api.model`/`api.api_key_env` 仍可使用 `CAMERA_WATCH_API_URL`/`CAMERA_WATCH_MODEL`/`CAMERA_WATCH_API_KEY_ENV`；配置文件覆盖它们。**最终有效 API 只在真正使用 API 时校验**（`calibrate` 始终使用；`watch` 仅 `auto_calibrate` 且非 `dry_run`）：先合并默认值/env/YAML/CLI，再校验最终 URL、authority/端口、`api_key_env` 标识符和数值范围；不使用 API 的 watcher 不因无效 API env 失败，错误 env/配置 API 可由合法 CLI 覆盖修复，最终仍无效才明确失败。
+- CLI 的 scalar 参数只有**显式提供**才覆盖配置（argparse 默认是“未提供”）；`--once`/`--dry-run`/`--auto-calibrate` 只做 true 覆盖；`--reference`/`--images`/`--lighting` 列表覆盖配置列表。当前没有 `--no-*` 反向开关；要关闭配置中的布尔项请编辑配置文件。`--config` 自身相对 CWD 解析。显式 CLI 空值（空字符串路径、`--operator ''` 等）会被拒绝；`source` 中的非法 `${...}`/控制字符以及所有路径中的控制字符会被拒绝。
+- 同一份配置可同时给两个命令：`watch` 使用顶层运行项及 `watch`/`thresholds`/`calibration`/`api`；`calibrate` 使用顶层 `images`/`lighting`/`store`/`reference_dir`/`camera_id`/`operator`/`notes`/`dry_run` 及 `calibration`/`api`。`source`/`references`/`interval`/`once`/`reconnect_attempts` 对 `calibrate` 无影响；`images`/`lighting` 对 `watch` 无影响。顶层 `operator`/`notes` 用于 `calibrate` 写入版本；`watch` 的自动重标定仍使用 `operator="auto"`（保持既有行为）。`lighting` 必须与**有效 images** 等长（`--images`/`--lighting` 覆盖后再次校验）。
+
+**字段覆盖**（严格校验，全部可从 YAML 修改）：
+
+- 顶层：`camera_id`、`store`、`reference_dir`、`references`（列表）、`source`、`images`（列表）、`lighting`（字符串列表）、`interval`、`once`、`dry_run`、`reconnect_attempts`、`operator`、`notes`；以及 section `watch`、`calibration`、`api`。
+- `watch`：`WatchConfig` 除顶层管理的 `calibration`/`dry_run` 外的全部字段——`suspect_confirmations`、`auto_calibrate`、`calibration_cooldown_seconds`、`max_calibration_attempts`、`frame_buffer_size`、`min_calibration_frames`、`calibration_sample_max_age_seconds`、`min_frame_mean`、`max_frame_mean`、`min_frame_std`、`min_frame_sharpness`、`duplicate_ssim_threshold`、`background_mask_margin`；`watch.thresholds` 下覆盖 `MotionThresholds` 全部字段（`max_features` … `occupied_grid_cols`，见示例）。
+- `calibration`：`CalibrationConfig` 全部字段——`grid`、`min_confidence`、`min_consensus`、`min_iou`、`max_frames`、`deduplicate_frames`、`duplicate_mean_abs_threshold`；`calibration.limits` 下覆盖 `RoiLimits` 全部字段（床/门面积上下界、`max_bed_door_iou`、`warp_min_aspect_change`、`warp_max_aspect_change`）。`CalibrationConfig(grid=GridSpec(...))` 仍受支持（M9）。
+- `api`：`VisionApiConfig` 全部字段——`url`、`model`、`api_key_env`、`timeout`、`max_retries`、`max_response_bytes`、`max_output_tokens`、`max_image_bytes`、`max_in_flight_requests`、`allow_http`。
+- 未列出的键/未知 section、显式非映射 section（如 `watch: null`/`api: null`）、`watch.calibration`/`watch.dry_run`（由顶层管理）都会被拒绝，不静默忽略拼写错误。加载时执行结构/类型/单字段范围检查：拒绝非有限数值、单字段越界（如 `max_features>0`、ratio 在 `(0,1]`、`min_frame_mean/max_frame_mean` 在 `[0,255]`、std/sharpness 上界、`max_frames<=10`、ROI 单字段面积上限等）、未知键/null section/alias/资源预算。**交叉字段语义在 CLI 覆盖合并后、对实际使用的配置执行**：`calibrate` 校验最终 `calibration`（如 `min_consensus<=max_frames`、ROI limits 的 min<max）；`watch` 校验最终 `watch`+`calibration`（如 `min_calibration_frames<=frame_buffer_size`、`min_calibration_frames>=calibration.min_consensus`、帧亮度 min<max、阈值小/大关系、`min_occupied_cells<=rows*cols`）；不使用的 section 的交叉约束不阻断另一命令。最终有效配置仍无效时明确失败（`config_error`）。最终 API 还校验 URL authority/端口（拒绝非法端口/凭据/控制字符）、HTTPS 策略、`api_key_env` 为合法环境变量标识符和数值范围；这些最终 API 错误不回显字段值。
+
+**路径解析**：
+
+- 配置文件中的相对 `store`、`reference_dir`、`references`、`images` 和本地文件 `source` 相对于**配置文件所在目录**解析；URL（`rtsp://`、`http(s)://` 等）对 `source` 原样保留，不当作路径。
+- 显式 CLI 的路径（`--store`、`--reference-dir`、`--reference`、`--images`、`--source` 等）仍相对于**当前工作目录**；CLI `--lighting`/配置 `lighting` 只做长度/非空标签校验。
+- **可信边界（L2）**：YAML 路径由受信操作员提供，不是沙盒——`..`、symlink/junction 或外部目录都是允许的显式配置，`resolve()` 后作为绝对路径传入；本原型只对**版本化 store 内部记录的 reference 路径/目录**执行 containment（见 §2）。不要把低权限用户可控的 YAML 当作路径隔离边界。
+- `source` 可写 `env:VAR` 或 `${VAR}`（可嵌入 URL），从环境变量读取；缺失变量、非法 `${not-valid}`、未闭合插值或控制字符（含 NUL）都会明确报错，且错误不回显变量值/凭据。示例使用本地占位路径，并注释展示 RTSP 的环境变量写法。
+
+**敏感信息与错误**：
+
+- 配置文件只写 `api.api_key_env`（环境变量名），**绝不写 API Key 实际值**；Key 始终由 `VisionApiClient` 在调用时从环境变量读取。
+- `source` 如含 RTSP 凭据仍会在日志/摘要中脱敏（用户应优先使用 `env:`/`${VAR}`）；审计/测试/示例使用虚构占位，不使用真实凭据。
+- YAML 解析或校验失败只输出固定/字段级安全消息，**不回显 YAML 片段、source 凭据或完整值**；未知键/section 不输出任意键名；配置值不会被当作路径/命令执行（路径仅经 `Path` 解析并传给既有文件读取函数）。公共 `SettingsError` 不保留 PyYAML/底层异常链（`from None`），库调用 traceback 也不带原始 YAML；API env 名缺失/非法错误不回显字段值或 env 名。
+- YAML 使用 `yaml.SafeLoader` + 自定义严格映射（拒绝重复/非字符串键）、拒绝 anchor/alias/递归结构；实际读取字节数、节点数和嵌套深度均有预算上限；400 位整数转换溢出、显式 null section、非法别名等变成字段级 `SettingsError`，不会抛出裸 `OverflowError` 或带原始内容。
+
 ## 3. 位移检测
 
 ### 3.1 共同采样空间与平移定义
@@ -88,7 +126,7 @@ tests/test_vision_*.py  # 合成图像 + mock 的回归测试
 5. 在共同内点上重新拟合 H 与 affine。H 转归一化后由 `validate_homography` 校验：有限、`H[2,2]` 非零、线性部分行列式 >0（拒绝奇异/镜像）、四个角点分母明显为正（拒绝画面内/边缘投影极点）、projection 项有限。
 6. H 与 affine 在中心、四角以及可选 ROI 四角处必须一致（最大差异 ≤ `homography_affine_tolerance` × 对角线）。不一致即不可靠。
 7. **空间支持**：共同内点必须横跨 `min_inlier_x_span` / `min_inlier_y_span`（默认 0.5，按估计平移的 overlap 缩小）的参考图范围，并占据至少 `min_occupied_cells` 个网格（3×3，按平移 overlap 放宽，最少 2）。一个局部移动块或重复纹理不能仅靠局部匹配通过。
-8. `cam_watch` 检测时把当前 canonical `bed_roi`/`door_roi` 作为排除区传给 ORB（`background_mask_margin` 默认 0.01）；显式 `assess_motion(exclude_rois=...)` 也可用于测试。
+8. `cam_watch` 检测时把当前 canonical `bed_roi`/`door_roi` 作为排除区传给 ORB，边距取配置的 `watch.background_mask_margin`（默认 0.01；显式 `assess_motion(..., background_mask_margin=...)` 也可用于测试）。
 9. 内点不足、H/affine 拟合失败、退化、空间支持不足、视角过强等 → `reliable=False`，不接受 warp。
 
 分类阈值（`MotionThresholds`，可配置且会做 finite/一致性校验）：
@@ -201,9 +239,10 @@ SSIM 是轻量全局实现（Gaussian window，无 skimage）；它只是辅助�
 ```
 
 - 读取图片、逐帧网格叠图、调用 API、解析、去重、共识、校验；成功保存干净代表参考帧与新版本配置，stdout 一行 JSON 摘要（含每帧 index/lighting/ok、`representative_index`、`saved/version/reference` 等）。
+- `--config <yaml>` 可用同一份配置文件提供 `images`/`store`/`api`/`calibration` 等参数；显式 CLI 覆盖配置，配置路径相对配置文件目录、CLI 路径相对 CWD（详见 §2.1 与 [config.example.yaml](config.example.yaml)）。
 - 退出码：`0` 已接受并保存；`2` pending（未达共识/置信度）或 `--dry-run`；`1` 输入/配置/运行时错误（argparse 参数错误也固定为 1）。
 - `--dry-run`：只校验图片、输入参数、API 配置（构造客户端校验 URL/HTTPS/model/超时，不读取 Key、不调用 `chat`）以及已存在的 store；不写任何文件。不调 API、不写配置/参考帧，退出 2。
-- `--lighting` 数量必须与 `--images` 一致；`--timeout/--max-retries/--max-response-bytes/--max-in-flight/--max-frames/--min-iou/--operator/--notes/--camera-id` 可选。
+- `--lighting` 数量必须与有效 `--images`/配置 `images` 一致（可来自配置文件），标签必须非空；`--config/--timeout/--max-retries/--max-response-bytes/--max-in-flight/--max-frames/--min-iou/--operator/--notes/--camera-id` 可选。未提供 `--images` 时使用配置的 `images`。
 - API/配置/参数错误只输出安全摘要；argparse 错误不原样回显未知 token（可能含凭据）。
 
 ### 7.2 持续监测
@@ -217,21 +256,19 @@ SSIM 是轻量全局实现（Gaussian window，无 skimage）；它只是辅助�
 ```
 
 - `--source` 支持视频文件/RTSP（OpenCV 为本地原型后端）；每帧输出 JSON，`source` 脱敏（RTSP 仅保留 scheme/host/port，不输出 userinfo/path/query）。
+- `--config <yaml>` 可用同一份配置文件提供 `source`/`references`/`store`/`watch`/`calibration`/`api` 等参数；显式 CLI 覆盖配置，配置路径相对配置文件目录、CLI 路径相对 CWD（详见 §2.1 与 [config.example.yaml](config.example.yaml)）。
 - 参考来源：`--reference`（可重复）或 store 当前 `reference`（校验 SHA-256）；至少一个。若同时存在 store canonical 而不匹配，则进入仅检测模式（见 §3.3）。
 - `--once` 读一帧后退出；默认循环到文件 EOF；收到 Ctrl-C 以 0 退出。
 - `--auto-calibrate` 启用自动重标定（必须同时有 `--store`，除非 `--dry-run`）；`--dry-run` 不构造客户端、不调 API、不写文件；`--reference-dir` 保存新参考目录；`--min-calibration-frames`（默认 3）/`--max-attempts`（默认 3）/`--cooldown`（默认 300）/`--reconnect-attempts`（0–10，默认 2）控制采样与重连。
 - 退出码：`0` 正常完成/Ctrl-C/本地文件读完；`1` 源无法打开、**RTSP/网络断流（有界重连失败）**、本地文件一帧都没有读到、输入/配置错误。持续性检测状态（VALID/SUSPECT/INVALID/PENDING）在每帧 JSON 中，不用退出码表达；API/标定异常被捕获为 `PENDING`，不崩溃循环。
 - 原生后端诊断隔离：OpenCV/FFmpeg 的 fd 2 在 `open_capture`、`capture.read` 和 `capture.release`（正常退出、重连前、打开失败、Ctrl-C finally）期间都重定向到空设备；网络源若无法建立 open 阶段的隔离则拒绝打开。RTSP URL/凭据不会被 native stderr 泄漏。网络读取失败/重连会通知 watcher 清空标定采样缓冲。argparse 错误只打印固定安全文案。
-- 参数：`--api-url/--model/--api-key-env/--timeout/--max-retries/--max-response-bytes/--max-in-flight/--grid/--min-confidence/--min-consensus/--min-iou/--max-frames/--suspect-confirmations/--min-calibration-frames/--cooldown/--max-attempts/--reconnect-attempts/--camera-id`。旧小位移持久化开关（`--min-roi-delta`/`--no-persist-warp`）已删除。
+- 参数：`--config/--api-url/--model/--api-key-env/--timeout/--max-retries/--max-response-bytes/--max-in-flight/--grid/--min-confidence/--min-consensus/--min-iou/--max-frames/--suspect-confirmations/--min-calibration-frames/--cooldown/--max-attempts/--reconnect-attempts/--camera-id`。旧小位移持久化开关（`--min-roi-delta`/`--no-persist-warp`）已删除。未提供 `--source`/`--reference` 时使用配置的 `source`/`references`。
 
 ## 8. 测试
 
 ```powershell
-# 新增/更新后的视觉原型测试
-.\.venv\Scripts\python.exe -m pytest tests/test_vision_models.py tests/test_vision_roi_store.py tests/test_vision_calibrate.py tests/test_vision_camera_watch.py -q -p no:cacheprovider
-
-# Windows PowerShell 不展开传给原生程序的通配符；显式列出四个文件
-.\.venv\Scripts\python.exe -m pytest tests/test_vision_models.py tests/test_vision_roi_store.py tests/test_vision_calibrate.py tests/test_vision_camera_watch.py -q -p no:cacheprovider
+# 五个视觉原型测试文件（含 settings/--config 回归）
+.\.venv\Scripts\python.exe -m pytest tests/test_vision_models.py tests/test_vision_roi_store.py tests/test_vision_calibrate.py tests/test_vision_camera_watch.py tests/test_vision_settings.py -q -p no:cacheprovider
 
 # 或由 PowerShell 先收集文件名再传给 pytest
 $files = Get-ChildItem tests/test_vision_*.py | ForEach-Object { $_.FullName }
@@ -241,9 +278,9 @@ $files = Get-ChildItem tests/test_vision_*.py | ForEach-Object { $_.FullName }
 .\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider --deselect tests/test_deploy_static.py::test_truenas_custom_app_yamls_are_self_contained
 ```
 
-当前视觉测试结果：**201 passed, 1 skipped**（skip 为当前 Windows 环境不允许创建 symlink 时的 containment 用例；其余用例仍在其他路径验证）。测试覆盖：common 采样空间的平移/分辨率/纵横比、四角投影、canonical 对齐/重启/显式旧参考、局部运动前景/重复纹理/透视不一致、共同内点、退化/镜像/极点单应、姿态分段采样、黑/冻结/低纹理、冷却/成功风暴/单次尝试、--once/断流/EOF、H3b/H3c 检测模式空 ROI/`roi_valid=false`/inconclusive 也不回 VALID（含初始 VALID、VALID 后回退、显式不匹配、局部纹理参考）、H4b 就绪+过期时黑/冻/断流不重试与恢复同姿态重试、H6b 端到端硬截止/慢分段读停止/release 原生日志隔离、H6c 有界 in-flight 与迟到结果隔离、H7b 整文件写入精确历史与伪造历史拒绝、API 重定向/读取超时/总预算/重复 key/超大数字、参考 SHA/清理/路径逃逸/写前快照。测试不依赖真实摄像头、真实 API、真实时间或网络。
+当前视觉测试结果：**241 passed, 1 skipped**（skip 为当前 Windows 环境不允许创建 symlink 时的 containment 用例；其余用例仍在其他路径验证）。测试覆盖：common 采样空间的平移/分辨率/纵横比、四角投影、canonical 对齐/重启/显式旧参考、局部运动前景/重复纹理/透视不一致、共同内点、退化/镜像/极点单应、姿态分段采样、黑/冻结/低纹理、冷却/成功风暴/单次尝试、--once/断流/EOF、H3b/H3c 检测模式空 ROI/`roi_valid=false`/inconclusive 也不回 VALID（含初始 VALID、VALID 后回退、显式不匹配、局部纹理参考）、H4b 就绪+过期时黑/冻/断流不重试与恢复同姿态重试、H6b 端到端硬截止/慢分段读停止/release 原生日志隔离、H6c 有界 in-flight 与迟到结果隔离、H7b 整文件写入精确历史与伪造历史拒绝、API 重定向/读取超时/总预算/重复 key/超大数字、参考 SHA/清理/路径逃逸/写前快照；`--config` YAML 示例加载/默认值/未知键/类型越界/路径解析/env source/环境变量 API 默认/两 CLI 共用/CLI 优先级/敏感值不回显，以及 H8（margin 实际掩码、YAML/CLI lighting）、H9（无效 API env 修复/无 API watcher 不受阻/最终无效拒绝/两 CLI）、H9b（加载 schema 与最终选中命令语义分离、CLI 修复交叉字段、standalone calibrate 忽略 watch 约束、watch 最终完整校验）、H10（阈值/质量/API 端口与 env 标识符、空 section、alias/深度/节点/实际字节预算、巨大整数、错误链不回显）、M8（非法 source 插值/控制字符/CLI 空值）和 M9（GridSpec 兼容）。测试不依赖真实摄像头、真实 API、真实时间或网络。
 
-全量（排除既有私有 YAML 用例）结果：**677 passed, 8 skipped, 1 deselected, 1 xfailed**（1 个 Starlette/AnyIO 弃用警告）。未排除时唯一的失败仍是既有私有 `truenas-custom-app.yml` 的 volume 路径断言；本原型不读取也不修改该私有文件。
+全量（排除既有私有 YAML 用例）结果：**717 passed, 8 skipped, 1 deselected, 1 xfailed**（1 个 Starlette/AnyIO 弃用警告）。未排除时唯一的失败仍是既有私有 `truenas-custom-app.yml` 的 volume 路径断言；本原型不读取也不修改该私有文件。
 
 ## 9. 安全与可靠性
 
@@ -262,4 +299,4 @@ $files = Get-ChildItem tests/test_vision_*.py | ForEach-Object { $_.FullName }
 - 网格标定仍是 4×4/5×5 及 cells→外接框原型；模型可能对多个有效帧输出一致但语义错误的 ROI（数据质量问题，不是几何校验能解决的）。
 - RTSP 读取使用 OpenCV 后端，重连次数有界但没有独立的逐帧读取超时/重连退避状态机；生产部署需加后端读取超时与网络健康监控。
 - 参考图可能包含人像；本地保存/发送网格图给所配 API 需要明确授权、留存策略和权限控制。未验证现场误报/漏报和隐私边界前，不应直接用本状态触发 NAS 事件。
-- H1–H7、M1–M4、M6（输入/网格/EOF/断流/有界重连）、M7（去重、黑参考/低纹理拒绝、红外式灰度/周期纹理回归）与 L1 已按审计清单修复；第二轮 H3b（检测模式空 ROI/`roi_valid=false`、不回 `VALID`）、H4b（当前帧健康且同姿态才触发，黑/冻/断流/过期缓冲不重试）、H6b（端到端硬截止、慢读停止、release 原生日志隔离）与 H7b（整文件写入精确历史校验）已修复并有回归。第三轮 H3c（含 inconclusive 的未验证参考永不 `VALID`、空 ROI、不计移动累计）与 H6c（有界 in-flight 并发额度、超时 worker 不累积、迟到结果不污染）已修复并有回归。M5 保留为单写者限制；M6 的逐帧硬件读取超时仍依赖 OpenCV 后端（见上）；真实昼夜/遮挡数据仍需现场验证。
+- H1–H7、M1–M4、M6（输入/网格/EOF/断流/有界重连）、M7（去重、黑参考/低纹理拒绝、红外式灰度/周期纹理回归）与 L1 已按审计清单修复；第二轮 H3b（检测模式空 ROI/`roi_valid=false`、不回 `VALID`）、H4b（当前帧健康且同姿态才触发，黑/冻/断流/过期缓冲不重试）、H6b（端到端硬截止、慢读停止、release 原生日志隔离）与 H7b（整文件写入精确历史校验）已修复并有回归。第三轮 H3c（含 inconclusive 的未验证参考永不 `VALID`、空 ROI、不计移动累计）与 H6c（有界 in-flight 并发额度、超时 worker 不累积、迟到结果不污染）已修复并有回归。YAML 复核 H8（`background_mask_margin` 实际掩码、顶层 `lighting` 与 CLI 覆盖）、H9（有效 API 延迟到实际使用时最终校验、env/配置可被 CLI 修复、无 API watcher 不受无效 env 阻断）、H10（阈值/质量/API 范围与关系、URL authority/端口/env 标识符、非映射 section、alias/深度/节点/实际字节预算、巨大整数字段化、公共错误去底层链且不回显值）与 M8（source 非法插值/控制字符、CLI 空值）/M9（`GridSpec` 兼容）/L2（可信 YAML 路径边界文档）已修复并有回归；H9b 已修复：加载仅做结构/类型/单字段范围校验，交叉字段语义延迟到 CLI 覆盖后按实际使用的配置校验（`calibrate` 不因未使用 `watch` 的交叉约束受阻，最终无效明确 `config_error`）。M5 保留为单写者限制；M6 的逐帧硬件读取超时仍依赖 OpenCV 后端（见上）；真实昼夜/遮挡数据仍需现场验证。

@@ -13,6 +13,7 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import threading
 import time
@@ -30,6 +31,16 @@ DEFAULT_MAX_RETRIES = 2
 DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_MAX_OUTPUT_TOKENS = 600
 DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def _is_positive_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and number > 0
 
 
 class VisionApiError(Exception):
@@ -350,24 +361,37 @@ class VisionApiClient:
             raise ApiConfigError("API URL must be a non-empty string")
         try:
             parsed = urllib.parse.urlsplit(config.url)
-        except ValueError as exc:
-            raise ApiConfigError("API URL is not valid") from exc
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ApiConfigError("API URL must be an absolute http(s) URL")
+        except ValueError:
+            raise ApiConfigError("API URL is not valid") from None
+        if any(ord(char) < 32 or char.isspace() for char in config.url):
+            raise ApiConfigError("API URL contains whitespace or control characters")
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ApiConfigError("API URL must be an absolute http(s) URL without credentials")
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ApiConfigError("API URL has an invalid port") from None
+        if port is not None and not (1 <= port <= 65535):
+            raise ApiConfigError("API URL has an invalid port")
         if parsed.scheme == "http" and not config.allow_http:
             raise ApiConfigError(
                 "API URL must use HTTPS (pass allow_http=True to override explicitly)"
             )
         if not isinstance(config.model, str) or not config.model.strip():
             raise ApiConfigError("API model must be a non-empty string")
-        if not isinstance(config.api_key_env, str) or not config.api_key_env.strip():
-            raise ApiConfigError("API key environment variable name must be set")
         if (
-            isinstance(config.timeout, bool)
-            or not isinstance(config.timeout, (int, float))
-            or not math.isfinite(config.timeout)
-            or config.timeout <= 0
+            not isinstance(config.api_key_env, str)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", config.api_key_env)
         ):
+            raise ApiConfigError(
+                "API key environment variable name must be a valid identifier"
+            )
+        if not _is_positive_finite_number(config.timeout):
             raise ApiConfigError("API timeout must be a finite positive number")
         if (
             isinstance(config.max_retries, bool)
@@ -375,14 +399,11 @@ class VisionApiClient:
             or config.max_retries < 0
         ):
             raise ApiConfigError("API max_retries must be a non-negative integer")
-        if (
-            not math.isfinite(config.max_response_bytes)
-            or config.max_response_bytes <= 0
-            or not math.isfinite(config.max_output_tokens)
-            or config.max_output_tokens <= 0
-        ):
+        if not _is_positive_finite_number(
+            config.max_response_bytes
+        ) or not _is_positive_finite_number(config.max_output_tokens):
             raise ApiConfigError("API response/token limits must be positive")
-        if not math.isfinite(config.max_image_bytes) or config.max_image_bytes <= 0:
+        if not _is_positive_finite_number(config.max_image_bytes):
             raise ApiConfigError("API image size limit must be positive")
         if (
             isinstance(config.max_in_flight_requests, bool)
@@ -452,9 +473,7 @@ class VisionApiClient:
         value = os.environ.get(self.config.api_key_env, "")
         value = value.strip()
         if not value:
-            raise MissingApiKeyError(
-                f"API key environment variable {self.config.api_key_env} is not set"
-            )
+            raise MissingApiKeyError("API key environment variable is not set")
         return value
 
     def chat(self, prompt: str, image_jpeg_bytes: bytes) -> str:

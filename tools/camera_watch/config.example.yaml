@@ -1,0 +1,101 @@
+# camera_watch 本地原型示例配置（可编辑；不含真实 Key/RTSP 凭据/私有路径）
+#
+# 用法（两个 CLI 共用同一份文件）：
+#   python -m tools.camera_watch.calibrate  --config tools/camera_watch/config.example.yaml
+#   python -m tools.camera_watch.camera_watch --config tools/camera_watch/config.example.yaml
+#
+# 优先级：dataclass 默认值 < 本文件 < 显式 CLI 参数。未知键/错误类型会被严格拒绝。
+# 配置中的相对路径相对于本文件所在目录解析；显式 CLI 路径仍相对于当前工作目录。
+# CAMERA_WATCH_API_KEY 只放 API Key 的环境变量名，实际 Key 只从环境变量读取。
+
+# ---- 顶层操作项 ----------------------------------------------------------
+camera_id: "camera-1"
+store: "./data/camera.json"             # 版本化配置 JSON（可被 --store 覆盖）
+reference_dir: "./data/refs"            # 干净参考帧目录（可被 --reference-dir 覆盖）
+references:                             # watch 参考图；可被 --reference 覆盖
+  - "./data/refs/ref_day.jpg"
+source: "./videos/camera.mp4"           # watch 输入；本地相对本文件目录，RTSP/HTTP URL 原样使用
+# RTSP 凭据不要明文写入本文件；用环境变量（任选一种写法）：
+# source: env:CAMERA_WATCH_SOURCE
+# source: "${CAMERA_WATCH_SOURCE}"
+images:                                 # calibrate 输入；可被 --images 覆盖
+  - "./images/ref_day.jpg"
+  - "./images/ref_night.jpg"
+lighting: ["day", "night"]              # calibrate 光照标签（非空字符串；与有效 images 等长，可被 --lighting 覆盖）
+interval: 1.0
+once: false
+dry_run: false
+reconnect_attempts: 2
+operator: "manual"
+notes: "example configuration"
+
+# ---- watch 运行参数（除 calibration/dry_run 由顶层管理）------------------
+watch:
+  suspect_confirmations: 3
+  auto_calibrate: false
+  calibration_cooldown_seconds: 300.0
+  max_calibration_attempts: 3
+  frame_buffer_size: 5
+  min_calibration_frames: 3
+  calibration_sample_max_age_seconds: 600.0
+  min_frame_mean: 8.0
+  max_frame_mean: 247.0
+  min_frame_std: 8.0
+  min_frame_sharpness: 5.0
+  duplicate_ssim_threshold: 0.999
+  background_mask_margin: 0.01
+  thresholds:
+    max_features: 1000
+    min_good_matches: 12
+    min_inliers: 10
+    min_inlier_ratio: 0.25
+    ratio_test: 0.75
+    ransac_threshold: 0.005
+    small_max_translation: 0.08
+    small_min_scale: 0.92
+    small_max_scale: 1.08
+    small_max_rotation_deg: 4.0
+    small_min_inlier_ratio: 0.25
+    large_translation: 0.15
+    large_min_scale: 0.85
+    large_max_scale: 1.15
+    large_rotation_deg: 8.0
+    ssim_unreliable_threshold: 0.55
+    aspect_ratio_tolerance: 0.02
+    homography_affine_tolerance: 0.02
+    min_inlier_x_span: 0.5
+    min_inlier_y_span: 0.5
+    min_occupied_cells: 4
+    occupied_grid_rows: 3
+    occupied_grid_cols: 3
+
+# ---- 网格标定参数 --------------------------------------------------------
+calibration:
+  grid: 4
+  min_confidence: 0.7
+  min_consensus: 2
+  min_iou: 0.5
+  max_frames: 5
+  deduplicate_frames: true
+  duplicate_mean_abs_threshold: 0.25
+  limits:
+    bed_min_area: 0.02
+    bed_max_area: 0.95
+    door_min_area: 0.005
+    door_max_area: 0.5
+    max_bed_door_iou: 0.2
+    warp_min_aspect_change: 0.25
+    warp_max_aspect_change: 4.0
+
+# ---- 视觉 API（OpenAI 兼容；Key 只从环境变量读取）-----------------------
+api:
+  url: "https://example.com/v1/chat/completions"
+  model: "your-vision-model"
+  api_key_env: "CAMERA_WATCH_API_KEY"     # 环境变量名，不是 Key 本身
+  timeout: 30.0
+  max_retries: 2
+  max_response_bytes: 1048576
+  max_output_tokens: 600
+  max_image_bytes: 8388608
+  max_in_flight_requests: 1
+  allow_http: false
