@@ -4,24 +4,28 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from .auth import (
@@ -101,6 +105,20 @@ _LOGIN_FALLBACK_HTML = (
 async def lifespan(app: FastAPI):
     if not settings.api_token:
         LOGGER.warning("API_TOKEN is not set; POST /api/events is unauthenticated")
+    if bool(settings.yolo_service_url) != bool(settings.yolo_service_token):
+        # Never print either value: the URL may contain credentials and the
+        # token is internal-only.
+        LOGGER.warning(
+            "YOLO_SERVICE_URL and YOLO_SERVICE_TOKEN must both be set; YOLO features are disabled"
+        )
+    elif (
+        settings.yolo_service_url
+        and settings.yolo_service_token
+        and not _yolo_configured()
+    ):
+        LOGGER.warning(
+            "YOLO_SERVICE_URL is not a valid http(s) URL; YOLO features are disabled"
+        )
     hls_manager.cleanup_startup()
     live_manager.cleanup_startup()
     live_manager.start()
@@ -201,6 +219,7 @@ class EventIn(BaseModel):
     end: Any
     caption: str | None = None
     caption_json: Any = None
+    event_types: list[Literal["bed_motion", "other_person"]] | None = None
     model: str | None = None
     prompt_version: str | None = None
     person_count: int | None = None
@@ -237,6 +256,478 @@ class CreateUserRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     new_password: str
+
+
+class YoloManualCalibration(BaseModel):
+    """Manual bed/person/other_person ROI submission.
+
+    ``door_roi`` (and any other unknown field) is deliberately rejected.  The
+    browser's session user is added server-side as ``actor``; it is never
+    accepted from the request body.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    bed_roi: list[Any]
+    person_roi: list[Any]
+    other_person_roi: list[Any] | None = None
+    # Required lease frame identity.  The YOLO service issues an opaque,
+    # per-process-epoch string ID (for example ``lease:<epoch>:<seq>``); never
+    # accept a number or coerce it.  The strict pattern rejects path/control/
+    # whitespace input before forwarding.
+    frame_id: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^lease:[0-9a-f]{24}:[1-9][0-9]{0,8}$",
+    )
+
+
+class YoloAutoRecalibrateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+class YoloProposalActionRequest(BaseModel):
+    """Confirm/reject one exact pending proposal, never "whatever is current"."""
+
+    model_config = ConfigDict(extra="forbid")
+    proposal_id: str = Field(
+        min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"
+    )
+
+
+class EventCaptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    caption: str | None
+    caption_json: Any = None
+
+
+class EventRecaptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start_ms: int | None = None
+    end_ms: int | None = None
+
+
+# ---- YOLO service proxy helpers -----------------------------------------
+
+
+_YOLO_UNSET = object()
+_YOLO_AUDIT_TARGET = "yolo"
+_YOLO_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_YOLO_MAX_CAPTION_CLIP_BYTES = 128 * 1024 * 1024
+_YOLO_MAX_CAPTION_CHARS = 4000
+_YOLO_MAX_CAPTION_JSON_BYTES = 32 * 1024
+# The manual-calibration drawing freezes a leased current frame.  The YOLO
+# service clamps this to camera.frame_lease_max_ttl_seconds (default 30 s) and
+# reports the effective TTL in X-Yolo-Frame-Lease-Ttl; the UI uses the header.
+_YOLO_FRAME_LEASE_SECONDS = 30
+
+
+class YoloProxyError(Exception):
+    """A YOLO service failure with an already-safe client-facing message."""
+
+    def __init__(
+        self, status_code: int, detail: str, upstream_status: int | None = None
+    ) -> None:
+        super().__init__(detail)
+        self.status_code = int(status_code)
+        self.detail = str(detail)
+        self.upstream_status = upstream_status
+
+
+def _yolo_service_base() -> tuple[str, str, int, str] | None:
+    """Return (scheme, host, port, base_path) for the configured service.
+
+    The URL is configuration, not user input.  Any userinfo in it is dropped
+    so the dedicated bearer token is the only credential sent.  A malformed or
+    incomplete setting behaves exactly like an unconfigured service.
+    """
+    if not settings.yolo_service_configured:
+        return None
+    try:
+        parsed = urlsplit(settings.yolo_service_url.strip())
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    base_path = parsed.path.rstrip("/")
+    return scheme, host, int(port), base_path
+
+
+def _yolo_configured() -> bool:
+    return _yolo_service_base() is not None
+
+
+def _redact_yolo_text(value: Any, *, limit: int = 500) -> str:
+    """Redact configured secrets/URLs and strip control characters."""
+    text = str(value)
+    token = settings.yolo_service_token
+    if token:
+        text = text.replace(token, "[redacted]")
+    url = settings.yolo_service_url.strip()
+    if url:
+        text = text.replace(url, "[yolo-service]")
+        base = url.rstrip("/")
+        if base and base != url:
+            text = text.replace(base, "[yolo-service]")
+    # Never reflect URL userinfo (for example http://user:pass@host).
+    text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)([^/@\s]+@)", r"\1[redacted]@", text)
+    text = _CONTROL_CHAR_RE.sub(" ", text)
+    return text[: max(1, int(limit))]
+
+
+def _yolo_forbidden_payload_key(key: Any) -> bool:
+    name = str(key).lower()
+    if name in {
+        "token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "password",
+        "secret",
+        "access_token",
+        "refresh_token",
+        "rtsp_url",
+        "service_url",
+        "base_url",
+        "image",
+        "jpeg",
+        "jpg",
+        "thumbnail",
+    }:
+        return True
+    if "base64" in name or (name.startswith("image") and name.endswith("_data")):
+        return True
+    # Internal filesystem paths are not needed by the browser (this also
+    # covers an event clip path if a service response ever included one).
+    return name == "path" or name.endswith("_path")
+
+
+def _yolo_public_payload(value: Any, depth: int = 0) -> Any:
+    """Bound and redact a YOLO service response before returning it to a client."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if len(result) >= 200:
+                break
+            if _yolo_forbidden_payload_key(key):
+                continue
+            result[str(key)] = _yolo_public_payload(item, depth + 1)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_yolo_public_payload(item, depth + 1) for item in list(value)[:200]]
+    if isinstance(value, str):
+        return _redact_yolo_text(value, limit=8000)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _redact_yolo_text(value, limit=1000)
+
+
+def _yolo_http_request(
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout: float,
+) -> tuple[int, dict[str, str], bytes]:
+    """Perform one internal YOLO HTTP request.
+
+    Kept as a small module-level seam so tests can substitute a fake service
+    without opening a socket.  Redirects are never followed by http.client, so
+    the internal bearer token cannot be forwarded to a redirected host.
+    """
+    base = _yolo_service_base()
+    if base is None:
+        raise YoloProxyError(503, "YOLO service is not configured")
+    scheme, host, port, base_path = base
+    target = base_path + path
+    connection: http.client.HTTPConnection
+    if scheme == "https":
+        connection = http.client.HTTPSConnection(host, port, timeout=timeout)
+    else:
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        connection.request(method.upper(), target, body=body, headers=headers)
+        response = connection.getresponse()
+        raw = response.read(_YOLO_MAX_RESPONSE_BYTES + 1)
+        if len(raw) > _YOLO_MAX_RESPONSE_BYTES:
+            raise YoloProxyError(502, "YOLO service response is too large")
+        response_headers = {
+            str(name).lower(): str(value) for name, value in response.getheaders()
+        }
+        return int(response.status), response_headers, raw
+    except YoloProxyError:
+        raise
+    except (OSError, ValueError, http.client.HTTPException):
+        # Do not include the exception text: it can contain internal host
+        # details.  The request never reaches the browser/logs with a token.
+        raise YoloProxyError(502, "YOLO service is unreachable") from None
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
+def _yolo_api_call(
+    method: str,
+    path: str,
+    *,
+    payload: Any = _YOLO_UNSET,
+    raw_body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float | None = None,
+    accept: str = "application/json",
+) -> tuple[int, dict[str, str], bytes]:
+    if not _yolo_configured():
+        raise YoloProxyError(503, "YOLO service is not configured")
+    if payload is not _YOLO_UNSET and raw_body is not None:
+        raise ValueError("payload and raw_body are mutually exclusive")
+    headers = {
+        "Authorization": f"Bearer {settings.yolo_service_token}",
+        "Accept": accept,
+        "Connection": "close",
+    }
+    body: bytes | None = raw_body
+    if payload is not _YOLO_UNSET:
+        body = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif content_type:
+        headers["Content-Type"] = content_type
+    effective_timeout = (
+        float(timeout)
+        if timeout is not None
+        else float(settings.yolo_service_timeout_seconds)
+    )
+    try:
+        return _yolo_http_request(
+            method, path, headers=headers, body=body, timeout=effective_timeout
+        )
+    except YoloProxyError:
+        raise
+    except Exception:
+        raise YoloProxyError(502, "YOLO service is unreachable") from None
+
+
+def _yolo_detail_from_response(data: bytes) -> str | None:
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    detail = payload.get("detail")
+    if isinstance(detail, str):
+        return _redact_yolo_text(detail, limit=500) or None
+    return None
+
+
+def _yolo_raise_for_http_status(status: int, data: bytes) -> None:
+    detail = _yolo_detail_from_response(data)
+    if status in {401, 403}:
+        # Do not turn an internal-token mismatch into a browser 401: that
+        # would look like the NAS session expired and could prompt a login loop.
+        raise YoloProxyError(
+            502, "YOLO service rejected the proxy credentials", status
+        )
+    if status in {400, 404, 409, 410, 413, 415, 422, 502, 503}:
+        if not detail:
+            detail = (
+                "YOLO service is unavailable"
+                if status == 503
+                else "YOLO service rejected the request"
+            )
+        raise YoloProxyError(status, detail, status)
+    if status == 429:
+        raise YoloProxyError(503, "YOLO service is busy", status)
+    if status >= 500:
+        raise YoloProxyError(502, "YOLO service error", status)
+    raise YoloProxyError(502, detail or "YOLO service rejected the request", status)
+
+
+def _yolo_json_call(
+    method: str,
+    path: str,
+    *,
+    payload: Any = _YOLO_UNSET,
+    raw_body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float | None = None,
+) -> Any:
+    status, _headers, data = _yolo_api_call(
+        method,
+        path,
+        payload=payload,
+        raw_body=raw_body,
+        content_type=content_type,
+        timeout=timeout,
+    )
+    if status != 200:
+        if status >= 400:
+            _yolo_raise_for_http_status(status, data)
+        raise YoloProxyError(502, "YOLO service returned an unexpected response", status)
+    if not data:
+        return {}
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise YoloProxyError(502, "YOLO service returned invalid JSON", status) from None
+
+
+def _yolo_audit_detail(payload: Any, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    detail: dict[str, Any] = dict(extra or {})
+    if isinstance(payload, dict):
+        if isinstance(payload.get("auto_recalibrate"), bool):
+            detail["auto_recalibrate"] = payload["auto_recalibrate"]
+        for key in ("current", "current_calibration"):
+            current = payload.get(key)
+            if isinstance(current, dict) and isinstance(current.get("version"), int):
+                detail["version"] = current["version"]
+        for key in ("pending", "pending_proposal"):
+            if key in payload:
+                detail["pending"] = payload.get(key) is not None
+    return detail
+
+
+def _yolo_proxy_action(
+    request: Request,
+    *,
+    action: str,
+    path: str,
+    payload: Any,
+    timeout: float | None = None,
+    extra: dict[str, Any] | None = None,
+) -> Any:
+    """POST to YOLO, audit the outcome, and return a sanitized payload."""
+    base_extra = dict(extra or {})
+    try:
+        upstream = _yolo_json_call("POST", path, payload=payload, timeout=timeout)
+    except YoloProxyError as exc:
+        detail = dict(base_extra)
+        detail.update(
+            {
+                "error": _redact_yolo_text(exc.detail, limit=500),
+                "upstream_status": exc.upstream_status,
+            }
+        )
+        _audit(
+            request,
+            action=action,
+            target=_YOLO_AUDIT_TARGET,
+            detail=detail,
+            success=False,
+        )
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    except Exception:
+        LOGGER.exception("YOLO proxy action failed action=%s", action)
+        detail = dict(base_extra)
+        detail["error"] = "internal_error"
+        _audit(
+            request,
+            action=action,
+            target=_YOLO_AUDIT_TARGET,
+            detail=detail,
+            success=False,
+        )
+        raise HTTPException(
+            status_code=502, detail="YOLO service request failed"
+        ) from None
+    safe = _yolo_public_payload(upstream)
+    _audit(
+        request,
+        action=action,
+        target=_YOLO_AUDIT_TARGET,
+        detail=_yolo_audit_detail(safe, base_extra),
+        success=True,
+    )
+    return safe
+
+
+def _yolo_roi(value: Any, name: str) -> list[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise HTTPException(
+            status_code=422, detail=f"{name} must be [x0, y0, x1, y1]"
+        )
+    coordinates: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise HTTPException(
+                status_code=422, detail=f"{name} coordinates must be numbers"
+            )
+        number = float(item)
+        if not math.isfinite(number) or number < 0.0 or number > 1.0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{name} coordinates must be normalized 0..1",
+            )
+        coordinates.append(number)
+    x0, y0, x1, y1 = coordinates
+    if x1 <= x0 or y1 <= y0:
+        raise HTTPException(
+            status_code=422, detail=f"{name} must have x1 > x0 and y1 > y0"
+        )
+    return coordinates
+
+
+def _normalize_caption_text(value: str) -> str | None:
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", text)
+    text = text.strip()
+    if not text:
+        return None
+    return text[:_YOLO_MAX_CAPTION_CHARS]
+
+
+def _validated_event_clip_path(row: dict[str, Any]) -> Path:
+    """Resolve an event clip from the DB record, confined to EVENT_DIR."""
+    if row.get("clip_status") != "ready" or not row.get("clip_path"):
+        raise HTTPException(status_code=409, detail="event clip is not ready")
+    try:
+        event_root = settings.event_dir.resolve()
+        path = Path(str(row["clip_path"])).resolve()
+        path.relative_to(event_root)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=409, detail="event clip is not ready") from None
+    if not path.is_file():
+        raise HTTPException(status_code=409, detail="event clip is not ready")
+    return path
+
+
+def _caption_multipart(
+    clip: bytes, start_ms: int | None, end_ms: int | None
+) -> tuple[bytes, str]:
+    """Build a multipart/form-data body for YOLO /caption/clip."""
+    boundary = uuid.uuid4().hex
+    chunks: list[bytes] = []
+    for name, value in (("start_ms", start_ms), ("end_ms", end_ms)):
+        if value is None:
+            continue
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{int(value)}\r\n"
+            ).encode("ascii")
+        )
+    chunks.append(
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="event-clip.mp4"\r\n'
+            "Content-Type: video/mp4\r\n\r\n"
+        ).encode("ascii")
+    )
+    chunks.append(clip)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("ascii"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
 # ---- helpers ------------------------------------------------------------
@@ -307,6 +798,17 @@ def _event_payload(row: dict) -> dict:
             caption_json = json.loads(row["caption_json"])
         except Exception:
             caption_json = None
+    event_types: list[str] | None = None
+    if row.get("event_types"):
+        try:
+            parsed_types = json.loads(row["event_types"])
+            if isinstance(parsed_types, list) and all(
+                isinstance(item, str) and item in {"bed_motion", "other_person"}
+                for item in parsed_types
+            ):
+                event_types = parsed_types
+        except Exception:
+            event_types = None
     return {
         "id": event_id,
         "camera_id": row.get("camera_id"),
@@ -318,6 +820,9 @@ def _event_payload(row: dict) -> dict:
         "clip_end_ms": row.get("clip_end_ms"),
         "caption": row.get("caption"),
         "caption_json": caption_json,
+        "caption_source": row.get("caption_source"),
+        "caption_version": int(row.get("caption_version") or 0),
+        "event_types": event_types,
         "model": row.get("model"),
         "prompt_version": row.get("prompt_version"),
         "person_count": row.get("person_count"),
@@ -397,7 +902,10 @@ def _segment_payload(row: dict) -> dict:
     }
 
 
-def _save_thumbnail(encoded: str) -> Path:
+_MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024
+
+
+def _decode_thumbnail(encoded: str) -> tuple[bytes, str]:
     text = encoded.strip()
     if text.startswith("data:"):
         _, _, text = text.partition(",")
@@ -407,7 +915,7 @@ def _save_thumbnail(encoded: str) -> Path:
         raise HTTPException(status_code=400, detail="thumbnail is not valid base64") from exc
     if not raw:
         raise HTTPException(status_code=400, detail="thumbnail is empty")
-    if len(raw) > 2 * 1024 * 1024:
+    if len(raw) > _MAX_THUMBNAIL_BYTES:
         raise HTTPException(status_code=413, detail="thumbnail is larger than 2 MB")
 
     if raw.startswith(b"\xff\xd8"):
@@ -418,7 +926,10 @@ def _save_thumbnail(encoded: str) -> Path:
         suffix = ".webp"
     else:
         suffix = ".jpg"
+    return raw, suffix
 
+
+def _save_thumbnail_bytes(raw: bytes, suffix: str) -> Path:
     thumb_dir = settings.event_dir / "thumbnails"
     thumb_dir.mkdir(parents=True, exist_ok=True)
     # Each uploaded thumbnail gets its own file so a concurrent/older event
@@ -434,6 +945,31 @@ def _save_thumbnail(encoded: str) -> Path:
         except OSError:
             pass
     return path
+
+
+def _save_thumbnail(encoded: str) -> Path:
+    raw, suffix = _decode_thumbnail(encoded)
+    return _save_thumbnail_bytes(raw, suffix)
+
+
+def _existing_thumbnail_matches(path_value: Any, raw: bytes) -> bool:
+    """Return True when an existing event thumbnail has exactly these bytes.
+
+    Used by the idempotent event ingest path so a device retry does not write
+    a duplicate file or replace a thumbnail unnecessarily.  Only paths inside
+    EVENT_DIR are considered.
+    """
+    if not path_value:
+        return False
+    try:
+        event_root = settings.event_dir.resolve()
+        candidate = Path(str(path_value)).resolve()
+        candidate.relative_to(event_root)
+        if not candidate.is_file() or candidate.stat().st_size != len(raw):
+            return False
+        return candidate.read_bytes() == raw
+    except (OSError, ValueError):
+        return False
 
 
 def _remove_old_thumbnail(previous_path: str | None) -> None:
@@ -1954,6 +2490,75 @@ def download_export(job_id: str):
 # ---- events -------------------------------------------------------------
 
 
+_YOLO_EVENT_INGEST_LOCKS: dict[str, "_EventIngestLock"] = {}
+_YOLO_EVENT_INGEST_LOCKS_GUARD = threading.Lock()
+_YOLO_EVENT_INGEST_LOCKS_MAX = 256
+
+
+class _EventIngestLock:
+    """Lock plus a reference count for every holder and waiter.
+
+    The registry must not evict a lock object while any request has taken it
+    (even if it has not acquired the lock yet).  ``in_use`` counts both holders
+    and waiters, so the last user is the only one that may remove the key.
+    """
+
+    __slots__ = ("lock", "in_use")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.in_use = 0
+
+
+@contextmanager
+def _event_ingest_lock(camera_id: str, external_id: str | None):
+    """Serialize one ``(camera_id, external_id)`` ingest in this process.
+
+    SQLite serializes the row write, but the NAS also writes the thumbnail file
+    and the event.ingest audit row outside that transaction.  The per-key lock
+    covers the whole request so two overlapping retries cannot both create a
+    thumbnail or both audit.  The registry protects active entries with a
+    reference count, so capacity pressure can never split the same key onto
+    two lock objects.
+
+    This is process-local; multi-process same-key side effects are a documented
+    deployment limitation.
+    """
+    if not external_id:
+        yield
+        return
+    key = f"{camera_id}\x00{external_id}"
+    with _YOLO_EVENT_INGEST_LOCKS_GUARD:
+        entry = _YOLO_EVENT_INGEST_LOCKS.get(key)
+        if entry is None:
+            if len(_YOLO_EVENT_INGEST_LOCKS) >= _YOLO_EVENT_INGEST_LOCKS_MAX:
+                # Evict only completely unused entries.  A lock that is held
+                # or awaited has in_use > 0 and must never be removed.  Never
+                # exceed the configured maximum in normal operation; if all
+                # entries are in use, let the registry grow rather than split
+                # an active key.
+                for stale_key, stale in list(_YOLO_EVENT_INGEST_LOCKS.items()):
+                    if stale.in_use == 0:
+                        _YOLO_EVENT_INGEST_LOCKS.pop(stale_key, None)
+                        if len(_YOLO_EVENT_INGEST_LOCKS) < _YOLO_EVENT_INGEST_LOCKS_MAX:
+                            break
+            entry = _EventIngestLock()
+            _YOLO_EVENT_INGEST_LOCKS[key] = entry
+        entry.in_use += 1
+    acquired = False
+    try:
+        entry.lock.acquire()
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            entry.lock.release()
+        with _YOLO_EVENT_INGEST_LOCKS_GUARD:
+            entry.in_use -= 1
+            if entry.in_use == 0 and _YOLO_EVENT_INGEST_LOCKS.get(key) is entry:
+                _YOLO_EVENT_INGEST_LOCKS.pop(key, None)
+
+
 @app.post("/api/events", dependencies=[Depends(require_api_token)])
 def ingest_event(body: EventIn, request: Request):
     camera_id = _camera_id(body.camera_id)
@@ -1961,71 +2566,109 @@ def ingest_event(body: EventIn, request: Request):
     external_id = (body.event_id or body.external_id or "").strip() or None
     provided = set(body.model_fields_set)
 
-    encoded_thumbnail = body.thumbnail_base64 or body.thumbnail
-    thumbnail_path: str | None = None
-    if encoded_thumbnail:
-        thumbnail_path = str(_save_thumbnail(encoded_thumbnail))
+    # Serialize the complete ingest side effects for one event key.  The
+    # SQLite upsert itself is atomic, but a concurrent duplicate would otherwise
+    # also create a second thumbnail file and a second event.ingest audit row
+    # before discovering the row already exists.
+    with _event_ingest_lock(camera_id, external_id):
+        encoded_thumbnail = body.thumbnail_base64 or body.thumbnail
+        thumbnail_path: str | None = None
+        if encoded_thumbnail:
+            try:
+                thumbnail_raw, thumbnail_suffix = _decode_thumbnail(encoded_thumbnail)
+            except HTTPException as exc:
+                if exc.status_code != 413:
+                    raise
+                # A device-supplied peak frame above the NAS storage limit must
+                # not make the whole event fail.  The NAS keeps the event and
+                # can extract a smaller thumbnail from recorded media later.
+                LOGGER.warning("event thumbnail omitted: larger than 2 MiB")
+                thumbnail_raw = None
+                thumbnail_suffix = ""
+            if thumbnail_raw is not None:
+                existing_event = (
+                    db.find_event_by_external(camera_id, external_id)
+                    if external_id
+                    else None
+                )
+                if existing_event and _existing_thumbnail_matches(
+                    existing_event.get("thumbnail_path"), thumbnail_raw
+                ):
+                    thumbnail_path = str(existing_event["thumbnail_path"])
+                else:
+                    thumbnail_path = str(
+                        _save_thumbnail_bytes(thumbnail_raw, thumbnail_suffix)
+                    )
 
-    payload_for_raw = body.model_dump(exclude={"thumbnail", "thumbnail_base64"}, exclude_none=True)
-    raw_json = json.dumps(payload_for_raw, ensure_ascii=False, default=str)[:200000]
+        payload_for_raw = body.model_dump(
+            exclude={"thumbnail", "thumbnail_base64"}, exclude_none=True
+        )
+        raw_json = json.dumps(payload_for_raw, ensure_ascii=False, default=str)[:200000]
 
-    data: dict[str, Any] = {
-        "camera_id": camera_id,
-        "external_id": external_id,
-        "start_ms": start_ms,
-        "end_ms": end_ms,
-        "source": body.source,
-        "caption": body.caption,
-        "caption_json": _json_text(body.caption_json),
-        "model": body.model,
-        "prompt_version": body.prompt_version,
-        "person_count": body.person_count,
-        "confidence": body.confidence,
-        "raw_json": raw_json,
-        "thumbnail_path": thumbnail_path,
-    }
-    # caption / caption_json / model / prompt_version / person_count /
-    # confidence / source are updated independently, and only when the request
-    # actually carried that field (an omitted field never clears a stored one).
-    optional_provided = {
-        name
-        for name in provided
-        if name
-        in {
-            "caption",
-            "caption_json",
-            "model",
-            "prompt_version",
-            "person_count",
-            "confidence",
-            "source",
-        }
-    }
-    result = db.ingest_event(
-        data,
-        optional_provided,
-        event_clip_enabled=settings.event_clip_enabled,
-    )
-    _remove_old_thumbnail(result.get("previous_thumbnail_path"))
-    worker.wake()
-    row = result.get("row")
-    event_id = str(result.get("id"))
-    _audit(
-        request,
-        action="event.ingest",
-        target=event_id,
-        # Never log external free text (source/external_id/caption) or the
-        # thumbnail payload.  Only internal identifiers and trusted values.
-        detail={
+        data: dict[str, Any] = {
             "camera_id": camera_id,
+            "external_id": external_id,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "source": body.source,
+            "caption": body.caption,
+            "caption_json": _json_text(body.caption_json),
+            "event_types": _json_text(body.event_types),
+            "model": body.model,
+            "prompt_version": body.prompt_version,
+            "person_count": body.person_count,
+            "confidence": body.confidence,
+            "raw_json": raw_json,
+            "thumbnail_path": thumbnail_path,
+        }
+        # caption / caption_json / model / prompt_version / person_count /
+        # confidence / source / event_types are updated independently, and only
+        # when the request actually carried that field (an omitted field never
+        # clears a stored one).  Caption updates are additionally protected in
+        # the DB once a human edit or re-caption has taken ownership.
+        optional_provided = {
+            name
+            for name in provided
+            if name
+            in {
+                "caption",
+                "caption_json",
+                "event_types",
+                "model",
+                "prompt_version",
+                "person_count",
+                "confidence",
+                "source",
+            }
+        }
+        result = db.ingest_event(
+            data,
+            optional_provided,
+            event_clip_enabled=settings.event_clip_enabled,
+        )
+        _remove_old_thumbnail(result.get("previous_thumbnail_path"))
+        if result.get("created") or result.get("changed"):
+            worker.wake()
+        row = result.get("row")
+        event_id = str(result.get("id"))
+        if result.get("created") or result.get("changed"):
+            _audit(
+                request,
+                action="event.ingest",
+                target=event_id,
+                # Never log external free text (source/external_id/caption) or
+                # the thumbnail payload.  Only internal identifiers and trusted
+                # values.
+                detail={
+                    "camera_id": camera_id,
+                    "created": bool(result.get("created")),
+                    "revision": int(row.get("revision") or 1) if row else None,
+                },
+            )
+        return {
             "created": bool(result.get("created")),
-            "revision": int(row.get("revision") or 1) if row else None,
-        },
-    )
-    return {
-        "created": bool(result.get("created")),
-        "event": _event_payload(row) if row else {"id": result.get("id")},
-    }
+            "event": _event_payload(row) if row else {"id": result.get("id")},
+        }
 
 
 @app.get("/api/events")
@@ -2078,4 +2721,573 @@ def event_clip(event_id: str):
             "Content-Disposition": f'inline; filename="{event_id}.mp4"',
             "Cache-Control": "public, max-age=3600",
         },
+    )
+
+
+# ---- event caption editing / recaption ----------------------------------
+
+
+@app.post("/api/events/{event_id}/caption")
+def update_event_caption(
+    event_id: str,
+    body: EventCaptionRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(require_session),
+):
+    """Edit only the human-visible caption; never touches media/time state."""
+    row = db.get_event(event_id)
+    if not row:
+        _audit(
+            request,
+            action="event.caption",
+            target=event_id,
+            detail={"reason": "not_found"},
+            success=False,
+        )
+        raise HTTPException(status_code=404, detail="event not found")
+
+    caption = body.caption
+    if caption is not None:
+        if len(caption) > _YOLO_MAX_CAPTION_CHARS:
+            _audit(
+                request,
+                action="event.caption",
+                target=event_id,
+                detail={"reason": "caption_too_long"},
+                success=False,
+            )
+            raise HTTPException(
+                status_code=422,
+                detail=f"caption must be at most {_YOLO_MAX_CAPTION_CHARS} characters",
+            )
+        caption = _normalize_caption_text(caption)
+
+    caption_json_changed = "caption_json" in body.model_fields_set
+    caption_json_text: str | None = None
+    if caption_json_changed:
+        caption_json_text = _json_text(body.caption_json)
+        if (
+            caption_json_text is not None
+            and len(caption_json_text.encode("utf-8")) > _YOLO_MAX_CAPTION_JSON_BYTES
+        ):
+            _audit(
+                request,
+                action="event.caption",
+                target=event_id,
+                detail={"reason": "caption_json_too_large"},
+                success=False,
+            )
+            raise HTTPException(
+                status_code=422,
+                detail=f"caption_json must be at most {_YOLO_MAX_CAPTION_JSON_BYTES} bytes",
+            )
+
+    row = db.update_event_caption_manual(
+        event_id,
+        caption,
+        caption_json_text,
+        update_caption_json=caption_json_changed,
+    )
+    if not row:
+        _audit(
+            request,
+            action="event.caption",
+            target=event_id,
+            detail={"reason": "not_found"},
+            success=False,
+        )
+        raise HTTPException(status_code=404, detail="event not found")
+    _audit(
+        request,
+        action="event.caption",
+        target=event_id,
+        # Never store caption free text in the audit log.
+        detail={
+            "caption_length": len(caption) if caption else 0,
+            "caption_json_changed": bool(caption_json_changed),
+            "caption_version": int(row.get("caption_version") or 0),
+        },
+    )
+    return {"event": _event_payload(row)}
+
+
+@app.post("/api/events/{event_id}/recaption")
+def recaption_event(
+    event_id: str,
+    request: Request,
+    body: EventRecaptionRequest | None = None,
+    user: dict[str, Any] = Depends(require_session),
+):
+    """Re-caption a ready event clip through the internal YOLO service.
+
+    Only the caption (and optional structured caption JSON returned by the
+    service) is updated.  Event times, thumbnail, revision and clip state are
+    left untouched, and the clip path never reaches the browser or audit log.
+    """
+    start_ms = body.start_ms if body else None
+    end_ms = body.end_ms if body else None
+
+    def fail(status_code: int, message: str, **detail: Any) -> None:
+        audit_detail: dict[str, Any] = {
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            **detail,
+        }
+        _audit(
+            request,
+            action="event.recaption",
+            target=event_id,
+            detail=audit_detail,
+            success=False,
+        )
+        raise HTTPException(status_code=status_code, detail=message)
+
+    row = db.get_event(event_id)
+    if not row:
+        fail(404, "event not found", reason="not_found")
+
+    if start_ms is not None and start_ms < 0:
+        fail(422, "start_ms must be >= 0", reason="invalid_range")
+    if end_ms is not None and end_ms < 0:
+        fail(422, "end_ms must be >= 0", reason="invalid_range")
+    if end_ms is not None and start_ms is None and end_ms <= 0:
+        fail(422, "end_ms must be greater than 0", reason="invalid_range")
+    if start_ms is not None and end_ms is not None and end_ms <= start_ms:
+        fail(422, "end_ms must be after start_ms", reason="invalid_range")
+    max_range_ms = settings.max_export_seconds * 1000
+    if start_ms is not None and start_ms > max_range_ms:
+        fail(
+            422,
+            f"recaption range exceeds {settings.max_export_seconds} seconds",
+            reason="invalid_range",
+        )
+    if end_ms is not None and end_ms > max_range_ms:
+        fail(
+            422,
+            f"recaption range exceeds {settings.max_export_seconds} seconds",
+            reason="invalid_range",
+        )
+
+    # Capture the media and description identity before the (possibly slow)
+    # YOLO call; the final write is conditional on all of it still matching.
+    expected_revision = int(row.get("revision") or 1)
+    expected_caption_version = int(row.get("caption_version") or 0)
+    expected_clip_path = str(row.get("clip_path") or "")
+    expected_clip_start_ms = row.get("clip_start_ms")
+    expected_clip_end_ms = row.get("clip_end_ms")
+
+    try:
+        clip_path = _validated_event_clip_path(row)
+    except HTTPException as exc:
+        fail(exc.status_code, str(exc.detail), reason="clip_not_ready")
+
+    try:
+        clip_stat = clip_path.stat()
+    except OSError:
+        fail(409, "event clip is not ready", reason="clip_not_ready")
+    clip_size = clip_stat.st_size
+    clip_mtime_ns = clip_stat.st_mtime_ns
+    if clip_size > _YOLO_MAX_CAPTION_CLIP_BYTES:
+        fail(413, "event clip is too large for recaption", reason="clip_too_large")
+
+    try:
+        with clip_path.open("rb") as handle:
+            clip_bytes = handle.read(_YOLO_MAX_CAPTION_CLIP_BYTES + 1)
+    except OSError:
+        fail(409, "event clip is not ready", reason="clip_not_ready")
+    if len(clip_bytes) > _YOLO_MAX_CAPTION_CLIP_BYTES:
+        fail(413, "event clip is too large for recaption", reason="clip_too_large")
+
+    multipart_body, content_type = _caption_multipart(clip_bytes, start_ms, end_ms)
+    try:
+        payload = _yolo_json_call(
+            "POST",
+            "/caption/clip",
+            raw_body=multipart_body,
+            content_type=content_type,
+            timeout=settings.yolo_caption_timeout_seconds,
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("caption"), str):
+            raise YoloProxyError(502, "YOLO caption response is invalid")
+        caption = _normalize_caption_text(payload["caption"])
+        if caption is None:
+            raise YoloProxyError(502, "YOLO caption response was empty")
+        caption_json_supplied = "caption_json" in payload
+        caption_json_text: str | None = None
+        if caption_json_supplied:
+            caption_json_text = _json_text(payload["caption_json"])
+            if (
+                caption_json_text is not None
+                and len(caption_json_text.encode("utf-8"))
+                > _YOLO_MAX_CAPTION_JSON_BYTES
+            ):
+                raise YoloProxyError(502, "YOLO caption response is too large")
+        # If the service returns only text, the old structured caption belongs
+        # to the old description and is cleared.  This matches the documented
+        # /caption/clip response (caption + frames).
+        frames_value = payload.get("frames")
+        try:
+            frames = int(frames_value) if frames_value is not None else 0
+        except (TypeError, ValueError):
+            frames = 0
+    except YoloProxyError as exc:
+        fail(
+            exc.status_code,
+            exc.detail,
+            reason="upstream_error",
+            upstream_status=exc.upstream_status,
+            error=_redact_yolo_text(exc.detail, limit=500),
+        )
+    except Exception:
+        LOGGER.exception("recaption processing failed event=%s", event_id)
+        fail(502, "YOLO service request failed", reason="internal_error")
+
+    # The file itself must not have been replaced while the request was in
+    # flight, in addition to the DB revision/clip/caption-version checks.
+    try:
+        current_stat = clip_path.stat()
+    except OSError:
+        fail(
+            409,
+            "event clip changed during recaption; refresh and review",
+            reason="clip_changed",
+        )
+    if (
+        current_stat.st_size != clip_size
+        or current_stat.st_mtime_ns != clip_mtime_ns
+    ):
+        fail(
+            409,
+            "event clip changed during recaption; refresh and review",
+            reason="clip_changed",
+        )
+
+    if not db.update_event_caption_recaption_cas(
+        event_id,
+        caption,
+        caption_json_text,
+        expected_revision=expected_revision,
+        expected_caption_version=expected_caption_version,
+        expected_clip_path=expected_clip_path,
+        expected_clip_start_ms=expected_clip_start_ms,
+        expected_clip_end_ms=expected_clip_end_ms,
+    ):
+        fail(
+            409,
+            "event changed during recaption; refresh and review",
+            reason="conflict",
+        )
+    row = db.get_event(event_id)
+    if not row:
+        fail(404, "event not found", reason="not_found")
+    _audit(
+        request,
+        action="event.recaption",
+        target=event_id,
+        detail={
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "frames": frames,
+            "caption_length": len(caption),
+            "caption_json_updated": True,
+            "caption_json_supplied": caption_json_supplied,
+            "caption_version": int(row.get("caption_version") or 0),
+        },
+    )
+    return {"event": _event_payload(row), "frames": frames}
+
+
+# ---- YOLO monitor proxy --------------------------------------------------
+
+
+@app.get("/api/yolo/status", dependencies=[Depends(require_session)])
+def yolo_status():
+    if not _yolo_configured():
+        return {"configured": False, "available": False, "running": False}
+    try:
+        payload = _yolo_json_call("GET", "/status")
+    except YoloProxyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=502, detail="YOLO service returned an invalid status response"
+        )
+    safe = _yolo_public_payload(payload)
+    safe["configured"] = True
+    safe.setdefault("available", True)
+    # The NAS never rewrites an event camera ID.  Show the YOLO service's
+    # event/stream labels next to this deployment's CAMERA_ID so an operator
+    # can align them during deployment.
+    safe["web_camera_id"] = settings.camera_id
+    event_camera_id = safe.get("event_camera_id")
+    safe["camera_id_mismatch"] = (
+        bool(str(event_camera_id) != settings.camera_id)
+        if isinstance(event_camera_id, str) and event_camera_id
+        else None
+    )
+    return safe
+
+
+_YOLO_FRAME_ID_RE = re.compile(r"^lease:[0-9a-f]{24}:(?:[1-9][0-9]{0,8}|frame:[1-9][0-9]{0,11})$")
+_YOLO_LEASE_ID_RE = re.compile(r"^lease:[0-9a-f]{24}:[1-9][0-9]{0,8}$")
+
+
+def _yolo_frame_id_value(value: Any) -> str | None:
+    """Return a safe YOLO lease/frame ID string, or None.
+
+    IDs are opaque strings with a per-process epoch (for example
+    ``lease:<epoch>:<seq>``); the NAS never coerces them to numbers.
+    """
+    if isinstance(value, bool) or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or not text.startswith("lease:"):
+        return None
+    return text if _YOLO_FRAME_ID_RE.fullmatch(text) else None
+
+
+def _yolo_preview_success_headers(
+    upstream_headers: dict[str, str],
+    *,
+    include_lease: bool = False,
+) -> dict[str, str]:
+    response_headers = {
+        "Cache-Control": "private, no-store",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "X-Content-Type-Options": "nosniff",
+    }
+    raw_frame_id = upstream_headers.get("x-yolo-frame-id")
+    frame_id = _yolo_frame_id_value(raw_frame_id)
+    if include_lease:
+        # Only a per-lease epoch/sequence ID may back a manual calibration;
+        # ordinary preview IDs (``...:frame:<n>``) and malformed values are not
+        # valid leases.
+        if frame_id is None or not _YOLO_LEASE_ID_RE.fullmatch(frame_id):
+            raise YoloProxyError(502, "YOLO service returned an invalid frame ID")
+    if frame_id is not None:
+        # The UI binds a manual ROI save to the exact leased frame it drew.
+        # Forward the opaque service-issued string verbatim (never invent or
+        # coerce a frame ID on the NAS side).
+        response_headers["X-Yolo-Frame-Id"] = frame_id
+    if (upstream_headers.get("x-yolo-frame-stale") or "").strip() == "1":
+        response_headers["X-Yolo-Frame-Stale"] = "1"
+    if include_lease and response_headers.get("X-Yolo-Frame-Stale") == "1":
+        # A stale/disconnected current preview can be shown as a snapshot but
+        # must never be treated as a valid manual-calibration lease.
+        raise HTTPException(
+            status_code=409,
+            detail="camera frame is stale or disconnected; refresh preview",
+        )
+    if include_lease and (upstream_headers.get("x-yolo-frame-lease") or "").strip() == "1":
+        response_headers["X-Yolo-Frame-Lease"] = "1"
+        ttl = (upstream_headers.get("x-yolo-frame-lease-ttl") or "").strip()
+        try:
+            ttl_value = float(ttl)
+        except ValueError:
+            ttl_value = -1.0
+        if math.isfinite(ttl_value) and 0 < ttl_value <= 3600:
+            response_headers["X-Yolo-Frame-Lease-Ttl"] = f"{ttl_value:g}"
+    return response_headers
+
+
+def _yolo_fetch_preview(
+    query: dict[str, str]
+) -> tuple[bytes, dict[str, str]]:
+    """Fetch a JPEG preview and return (jpeg, upstream_headers).
+
+    Only an exact 200 image/jpeg with a JPEG SOI marker is a success.  The
+    upstream headers are used only for safe frame/lease metadata.
+    """
+    path = "/preview" + (f"?{urlencode(query)}" if query else "")
+    try:
+        status, headers, data = _yolo_api_call(
+            "GET",
+            path,
+            timeout=settings.yolo_preview_timeout_seconds,
+            accept="image/jpeg",
+        )
+    except YoloProxyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    if status != 200:
+        if status >= 400:
+            try:
+                _yolo_raise_for_http_status(status, data)
+            except YoloProxyError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code, detail=exc.detail
+                ) from None
+        raise HTTPException(
+            status_code=502,
+            detail="YOLO preview did not return a successful JPEG response",
+        )
+    content_type = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type != "image/jpeg" or not data.startswith(b"\xff\xd8"):
+        raise HTTPException(
+            status_code=502, detail="YOLO preview did not return a JPEG image"
+        )
+    return data, headers
+
+
+def _yolo_preview_response(
+    data: bytes,
+    upstream_headers: dict[str, str],
+    *,
+    include_lease: bool = False,
+) -> Response:
+    try:
+        response_headers = _yolo_preview_success_headers(
+            upstream_headers, include_lease=include_lease
+        )
+    except YoloProxyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers=response_headers,
+    )
+
+
+@app.get("/api/yolo/preview", dependencies=[Depends(require_session)])
+def yolo_preview(
+    variant: str | None = Query(default=None, pattern=r"^(current|pending|raw)$"),
+    proposal_id: str | None = Query(
+        default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$"
+    ),
+):
+    query: dict[str, str] = {}
+    if variant:
+        query["variant"] = variant
+    if proposal_id and variant == "pending":
+        query["proposal_id"] = proposal_id
+    data, headers = _yolo_fetch_preview(query)
+    return _yolo_preview_response(data, headers)
+
+
+@app.post("/api/yolo/preview/lease", dependencies=[Depends(require_session)])
+def yolo_preview_lease():
+    """Lease the exact current frame the operator will draw on.
+
+    The caller must use the returned X-Yolo-Frame-Id in the subsequent manual
+    calibration request.  YOLO TTLs are bounded (default 30 s) and a lease is
+    single-use on successful manual apply.
+    """
+    if not _yolo_configured():
+        raise HTTPException(status_code=503, detail="YOLO service is not configured")
+    query = {
+        "variant": "current",
+        "lease_seconds": str(_YOLO_FRAME_LEASE_SECONDS),
+    }
+    data, headers = _yolo_fetch_preview(query)
+    if (headers.get("x-yolo-frame-stale") or "").strip() == "1":
+        raise HTTPException(
+            status_code=409,
+            detail="camera frame is stale or disconnected; refresh preview",
+        )
+    response = _yolo_preview_response(data, headers, include_lease=True)
+    if response.headers.get("X-Yolo-Frame-Lease") != "1" or "X-Yolo-Frame-Id" not in response.headers:
+        raise HTTPException(
+            status_code=502,
+            detail="YOLO service did not create a frame lease",
+        )
+    return response
+
+
+@app.post("/api/yolo/calibration/api")
+def yolo_calibration_api(
+    request: Request,
+    user: dict[str, Any] = Depends(require_session),
+):
+    return _yolo_proxy_action(
+        request,
+        action="yolo.calibration.api",
+        path="/calibration/propose/api",
+        payload={"actor": user["username"]},
+    )
+
+
+@app.post("/api/yolo/calibration/manual")
+def yolo_calibration_manual(
+    body: YoloManualCalibration,
+    request: Request,
+    user: dict[str, Any] = Depends(require_session),
+):
+    try:
+        bed_roi = _yolo_roi(body.bed_roi, "bed_roi")
+        person_roi = _yolo_roi(body.person_roi, "person_roi")
+        other_roi = (
+            None
+            if body.other_person_roi is None
+            else _yolo_roi(body.other_person_roi, "other_person_roi")
+        )
+    except HTTPException as exc:
+        _audit(
+            request,
+            action="yolo.calibration.manual",
+            target=_YOLO_AUDIT_TARGET,
+            detail={"reason": "invalid_roi", "error": _redact_yolo_text(exc.detail)},
+            success=False,
+        )
+        raise
+    payload: dict[str, Any] = {
+        "bed_roi": bed_roi,
+        "person_roi": person_roi,
+        "other_person_roi": other_roi,
+        "actor": user["username"],
+        "frame_id": body.frame_id.strip(),
+    }
+    return _yolo_proxy_action(
+        request,
+        action="yolo.calibration.manual",
+        path="/calibration/manual",
+        payload=payload,
+    )
+
+
+@app.post("/api/yolo/calibration/confirm")
+def yolo_calibration_confirm(
+    body: YoloProposalActionRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(require_session),
+):
+    return _yolo_proxy_action(
+        request,
+        action="yolo.calibration.confirm",
+        path="/calibration/confirm",
+        payload={
+            "proposal_id": body.proposal_id,
+            "actor": user["username"],
+        },
+    )
+
+
+@app.post("/api/yolo/calibration/reject")
+def yolo_calibration_reject(
+    body: YoloProposalActionRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(require_session),
+):
+    return _yolo_proxy_action(
+        request,
+        action="yolo.calibration.reject",
+        path="/calibration/reject",
+        payload={
+            "proposal_id": body.proposal_id,
+            "actor": user["username"],
+        },
+    )
+
+
+@app.post("/api/yolo/auto-recalibrate")
+def yolo_auto_recalibrate(
+    body: YoloAutoRecalibrateRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(require_session),
+):
+    return _yolo_proxy_action(
+        request,
+        action="yolo.auto_recalibrate",
+        path="/auto-recalibrate",
+        payload={"enabled": bool(body.enabled)},
+        extra={"enabled": bool(body.enabled)},
     )

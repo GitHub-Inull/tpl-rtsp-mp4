@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _AUDIO_MODES = {"auto", "copy", "aac", "none"}
@@ -32,6 +32,15 @@ def _env_float(name: str, default: float) -> float:
     if not math.isfinite(parsed):
         return default
     return parsed
+
+
+def _env_int_optional(name: str, default: int) -> int:
+    """Optional tuning values: malformed input falls back instead of failing
+    application startup (for example a typo in a YOLO timeout variable)."""
+    try:
+        return _env_int(name, default)
+    except (TypeError, ValueError):
+        return default
 
 
 def _env_choice(name: str, default: str, choices: set[str]) -> str:
@@ -152,6 +161,16 @@ class Settings:
     auth_lockout_seconds: int
     audit_log_retention_days: float
 
+    # Optional YOLO monitor service (separate Debian sidebar; not part of the
+    # NAS runtime).  The URL/token are internal-only and the token must never
+    # be returned to a browser or written to logs.  An empty URL or token
+    # disables every YOLO route in the Web UI (shown as "not configured").
+    yolo_service_url: str = field(repr=False)
+    yolo_service_token: str = field(repr=False)
+    yolo_service_timeout_seconds: int
+    yolo_preview_timeout_seconds: int
+    yolo_caption_timeout_seconds: int
+
     ffmpeg_bin: str
     ffprobe_bin: str
     rtsp_timeout_us: int
@@ -172,6 +191,11 @@ class Settings:
     @property
     def live_dir(self) -> Path:
         return self.hls_dir / "live"
+
+    @property
+    def yolo_service_configured(self) -> bool:
+        """YOLO proxying needs both an internal URL and an internal token."""
+        return bool(self.yolo_service_url and self.yolo_service_token)
 
 
 def load_settings() -> Settings:
@@ -270,6 +294,17 @@ def load_settings() -> Settings:
         ),
         auth_lockout_seconds=min(86_400, max(0, _env_int("AUTH_LOCKOUT_SECONDS", 900))),
         audit_log_retention_days=max(0.0, _env_float("AUDIT_LOG_RETENTION_DAYS", 0.0)),
+        yolo_service_url=os.getenv("YOLO_SERVICE_URL", "").strip(),
+        yolo_service_token=os.getenv("YOLO_SERVICE_TOKEN", "").strip(),
+        yolo_service_timeout_seconds=min(
+            120, max(1, _env_int_optional("YOLO_SERVICE_TIMEOUT_SECONDS", 10))
+        ),
+        yolo_preview_timeout_seconds=min(
+            30, max(1, _env_int_optional("YOLO_PREVIEW_TIMEOUT_SECONDS", 5))
+        ),
+        yolo_caption_timeout_seconds=min(
+            300, max(1, _env_int_optional("YOLO_CAPTION_TIMEOUT_SECONDS", 120))
+        ),
         ffmpeg_bin=os.getenv("FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=os.getenv("FFPROBE_BIN", "ffprobe"),
         rtsp_timeout_us=max(1_000_000, _env_int("RTSP_TIMEOUT_US", 15_000_000)),

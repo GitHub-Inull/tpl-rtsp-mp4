@@ -78,6 +78,12 @@ services:
       LIVE_HLS_LIST_SIZE: ${LIVE_HLS_LIST_SIZE:-6}
       LIVE_IDLE_SECONDS: ${LIVE_IDLE_SECONDS:-60}
       LIVE_START_TIMEOUT_SECONDS: ${LIVE_START_TIMEOUT_SECONDS:-25}
+      # Optional internal YOLO service (separate host, camera2 substream).
+      # Its token is used server-side only and is never sent to browsers or
+      # written to logs. Leave URL/token empty to disable the YOLO page.
+      YOLO_SERVICE_URL: ${YOLO_SERVICE_URL:-}
+      YOLO_SERVICE_TOKEN: ${YOLO_SERVICE_TOKEN:-}
+      YOLO_SERVICE_TIMEOUT_SECONDS: ${YOLO_SERVICE_TIMEOUT_SECONDS:-10}
       MAX_PLAY_SECONDS: ${MAX_PLAY_SECONDS:-14400}
       MAX_EXPORT_SECONDS: ${MAX_EXPORT_SECONDS:-14400}
       HLS_WAIT_SECONDS: ${HLS_WAIT_SECONDS:-45}

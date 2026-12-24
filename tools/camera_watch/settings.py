@@ -483,6 +483,12 @@ def _reject_unknown(values: Mapping[str, Any], allowed: set[str], section: str) 
 
 
 def _coerce_by_default(default: Any, value: Any, name: str) -> Any:
+    if default is None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise SettingsError(f"{name} must be a string or null")
+        return value
     if isinstance(default, bool):
         if not isinstance(value, bool):
             raise SettingsError(f"{name} must be a boolean")

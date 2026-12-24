@@ -939,6 +939,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-url", help="OpenAI-compatible chat-completions URL")
     parser.add_argument("--model", help="vision model name")
     parser.add_argument("--api-key-env", help="environment variable holding the API key")
+    parser.add_argument(
+        "--reasoning-effort",
+        help="optional API reasoning_effort: none, low, medium, high",
+    )
     parser.add_argument("--grid", help="grid size: 4 (4x4) or 5 (5x5)")
     parser.add_argument("--min-confidence", type=float)
     parser.add_argument("--min-consensus", type=int)
@@ -981,6 +985,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("api_url", "url"),
             ("model", "model"),
             ("api_key_env", "api_key_env"),
+            ("reasoning_effort", "reasoning_effort"),
             ("timeout", "timeout"),
             ("max_retries", "max_retries"),
             ("max_response_bytes", "max_response_bytes"),

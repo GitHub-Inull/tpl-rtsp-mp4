@@ -91,7 +91,7 @@ dataclass 默认值 < 环境变量提供的 API 兼容默认值 < 配置文件 <
 - 顶层：`camera_id`、`store`、`reference_dir`、`references`（列表）、`source`、`images`（列表）、`lighting`（字符串列表）、`interval`、`once`、`dry_run`、`reconnect_attempts`、`operator`、`notes`；以及 section `watch`、`calibration`、`api`。
 - `watch`：`WatchConfig` 除顶层管理的 `calibration`/`dry_run` 外的全部字段——`suspect_confirmations`、`auto_calibrate`、`calibration_cooldown_seconds`、`max_calibration_attempts`、`frame_buffer_size`、`min_calibration_frames`、`calibration_sample_max_age_seconds`、`min_frame_mean`、`max_frame_mean`、`min_frame_std`、`min_frame_sharpness`、`duplicate_ssim_threshold`、`background_mask_margin`；`watch.thresholds` 下覆盖 `MotionThresholds` 全部字段（`max_features` … `occupied_grid_cols`，见示例）。
 - `calibration`：`CalibrationConfig` 全部字段——`grid`、`min_confidence`、`min_consensus`、`min_iou`、`max_frames`、`deduplicate_frames`、`duplicate_mean_abs_threshold`；`calibration.limits` 下覆盖 `RoiLimits` 全部字段（床/门面积上下界、`max_bed_door_iou`、`warp_min_aspect_change`、`warp_max_aspect_change`）。`CalibrationConfig(grid=GridSpec(...))` 仍受支持（M9）。
-- `api`：`VisionApiConfig` 全部字段——`url`、`model`、`api_key_env`、`timeout`、`max_retries`、`max_response_bytes`、`max_output_tokens`、`max_image_bytes`、`max_in_flight_requests`、`allow_http`。
+- `api`：`VisionApiConfig` 全部字段——`url`、`model`、`api_key_env`、`reasoning_effort`、`timeout`、`max_retries`、`max_response_bytes`、`max_output_tokens`、`max_image_bytes`、`max_in_flight_requests`、`allow_http`。`reasoning_effort` 可选，默认 null/不发送；允许 `none`/`low`/`medium`/`high`（非法值/类型在最终 API 校验拒绝且不回显）。
 - 未列出的键/未知 section、显式非映射 section（如 `watch: null`/`api: null`）、`watch.calibration`/`watch.dry_run`（由顶层管理）都会被拒绝，不静默忽略拼写错误。加载时执行结构/类型/单字段范围检查：拒绝非有限数值、单字段越界（如 `max_features>0`、ratio 在 `(0,1]`、`min_frame_mean/max_frame_mean` 在 `[0,255]`、std/sharpness 上界、`max_frames<=10`、ROI 单字段面积上限等）、未知键/null section/alias/资源预算。**交叉字段语义在 CLI 覆盖合并后、对实际使用的配置执行**：`calibrate` 校验最终 `calibration`（如 `min_consensus<=max_frames`、ROI limits 的 min<max）；`watch` 校验最终 `watch`+`calibration`（如 `min_calibration_frames<=frame_buffer_size`、`min_calibration_frames>=calibration.min_consensus`、帧亮度 min<max、阈值小/大关系、`min_occupied_cells<=rows*cols`）；不使用的 section 的交叉约束不阻断另一命令。最终有效配置仍无效时明确失败（`config_error`）。最终 API 还校验 URL authority/端口（拒绝非法端口/凭据/控制字符）、HTTPS 策略、`api_key_env` 为合法环境变量标识符和数值范围；这些最终 API 错误不回显字段值。
 
 **路径解析**：
@@ -99,7 +99,7 @@ dataclass 默认值 < 环境变量提供的 API 兼容默认值 < 配置文件 <
 - 配置文件中的相对 `store`、`reference_dir`、`references`、`images` 和本地文件 `source` 相对于**配置文件所在目录**解析；URL（`rtsp://`、`http(s)://` 等）对 `source` 原样保留，不当作路径。
 - 显式 CLI 的路径（`--store`、`--reference-dir`、`--reference`、`--images`、`--source` 等）仍相对于**当前工作目录**；CLI `--lighting`/配置 `lighting` 只做长度/非空标签校验。
 - **可信边界（L2）**：YAML 路径由受信操作员提供，不是沙盒——`..`、symlink/junction 或外部目录都是允许的显式配置，`resolve()` 后作为绝对路径传入；本原型只对**版本化 store 内部记录的 reference 路径/目录**执行 containment（见 §2）。不要把低权限用户可控的 YAML 当作路径隔离边界。
-- `source` 可写 `env:VAR` 或 `${VAR}`（可嵌入 URL），从环境变量读取；缺失变量、非法 `${not-valid}`、未闭合插值或控制字符（含 NUL）都会明确报错，且错误不回显变量值/凭据。示例使用本地占位路径，并注释展示 RTSP 的环境变量写法。
+- `source` 可写 `env:VAR` 或 `${VAR}`（可嵌入 URL），从环境变量读取；缺失变量、非法 `${not-valid}`、未闭合插值或控制字符（含 NUL）都会明确报错，且错误不回显变量值/凭据。示例通过 `env:CAMERA_WATCH_SOURCE` 从环境变量读取 RTSP 地址，不包含实际凭据。
 
 **敏感信息与错误**：
 
@@ -203,9 +203,9 @@ SSIM 是轻量全局实现（Gaussian window，无 skimage）；它只是辅助�
 
 默认 `POST https://api.openai.com/v1/chat/completions`，Key 只从环境变量读取（默认 `CAMERA_WATCH_API_KEY`；`--api-key-env` 可改）；`--api-url`/`--model` 或 `CAMERA_WATCH_API_URL`/`CAMERA_WATCH_MODEL` 可覆盖。默认 HTTPS；仅显式 `allow_http=True` 可放开（CLI 不提供该开关）。
 
-- 请求体：`model`、`messages`（文本 + `data:image/jpeg;base64,...`）、`max_tokens`（默认 600）、`temperature=0`。
+- 请求体：`model`、`messages`（文本 + `data:image/jpeg;base64,...`）、`max_tokens`（默认 600）、`temperature=0`；仅当配置/CLI 设置 `reasoning_effort` 时加入同名字段（允许 `none`/`low`/`medium`/`high`；默认不发送以保持既有行为）。`--reasoning-effort` 可覆盖配置 `api.reasoning_effort`。已知某些 reasoning 模型需要显式 `reasoning_effort: "none"` 才返回正常 `content`。
 - **拒绝所有重定向**（自定义 opener handler）：301/302/303/307/308 直接转成 HTTP 错误，不向新域/降级目标发送 `Authorization`。
-- **端到端硬截止**（默认 30s，覆盖连接、响应头、分段正文和所有重试）：client 用 daemon worker + 剩余预算等待，到期立即向调用方抛 `ApiTimeoutError`，不会让实时循环等 transport 返回后才报错；默认 transport 另设 watchdog 在截止时关闭 response/socket，并在每次 `read` 前后检查 deadline（写入 socket 剩余超时），慢速分段响应会在到点停止读取。HTTP 非成功响应体不读取；读取阶段超时/传输错误归类为 `ApiTimeoutError`/`ApiTransportError` 并参与有限重试。
+- **端到端硬截止**（默认 30s，覆盖连接、响应头、分段正文和所有重试）：client 用 daemon worker + 剩余预算等待，到期立即向调用方抛 `ApiTimeoutError`，不会让实时循环等 transport 返回后才报错；默认 transport 另设 watchdog 在截止时关闭 response/socket，并在每次 `read` 前后检查 deadline（写入 socket 剩余超时），慢速分段响应会在到点停止读取。HTTP 非成功响应体不读取；读取阶段超时/传输错误（包括 chunked 响应中途关闭导致的 `IncompleteRead`/`OSError`/`AttributeError` 等）统一归类为 `ApiTimeoutError`/`ApiTransportError`（固定安全文案，不保留底层异常文本）并参与有限重试。
 - **有界 in-flight**：`max_in_flight_requests`（默认 1，范围 1–16；也可用 CLI `--max-in-flight`）。额度由 worker 在退出（含线程启动失败）时释放；已有超时 worker 尚未退出时，新的 `chat()` 快速安全失败为 `ApiInFlightLimitError`，不新建 worker、不进入重试风暴，直到旧 worker 完成释放额度后才恢复。迟到结果只写入旧调用的局部结果，不会污染后续标定（H6c）。
 - 仅超时、网络传输失败、HTTP 408/429/5xx 重试，最多 1+`max_retries`（默认 3 次尝试）；重试共享同一总预算。
 - 响应体/消息内容上限 1 MB（`--max-response-bytes`），图片上限 8 MB；错误信息不含 Key、Authorization、base64、URL 或响应体。
@@ -242,7 +242,7 @@ SSIM 是轻量全局实现（Gaussian window，无 skimage）；它只是辅助�
 - `--config <yaml>` 可用同一份配置文件提供 `images`/`store`/`api`/`calibration` 等参数；显式 CLI 覆盖配置，配置路径相对配置文件目录、CLI 路径相对 CWD（详见 §2.1 与 [config.example.yaml](config.example.yaml)）。
 - 退出码：`0` 已接受并保存；`2` pending（未达共识/置信度）或 `--dry-run`；`1` 输入/配置/运行时错误（argparse 参数错误也固定为 1）。
 - `--dry-run`：只校验图片、输入参数、API 配置（构造客户端校验 URL/HTTPS/model/超时，不读取 Key、不调用 `chat`）以及已存在的 store；不写任何文件。不调 API、不写配置/参考帧，退出 2。
-- `--lighting` 数量必须与有效 `--images`/配置 `images` 一致（可来自配置文件），标签必须非空；`--config/--timeout/--max-retries/--max-response-bytes/--max-in-flight/--max-frames/--min-iou/--operator/--notes/--camera-id` 可选。未提供 `--images` 时使用配置的 `images`。
+- `--lighting` 数量必须与有效 `--images`/配置 `images` 一致（可来自配置文件），标签必须非空；`--config/--reasoning-effort/--timeout/--max-retries/--max-response-bytes/--max-in-flight/--max-frames/--min-iou/--operator/--notes/--camera-id` 可选。未提供 `--images` 时使用配置的 `images`。
 - API/配置/参数错误只输出安全摘要；argparse 错误不原样回显未知 token（可能含凭据）。
 
 ### 7.2 持续监测
@@ -262,7 +262,7 @@ SSIM 是轻量全局实现（Gaussian window，无 skimage）；它只是辅助�
 - `--auto-calibrate` 启用自动重标定（必须同时有 `--store`，除非 `--dry-run`）；`--dry-run` 不构造客户端、不调 API、不写文件；`--reference-dir` 保存新参考目录；`--min-calibration-frames`（默认 3）/`--max-attempts`（默认 3）/`--cooldown`（默认 300）/`--reconnect-attempts`（0–10，默认 2）控制采样与重连。
 - 退出码：`0` 正常完成/Ctrl-C/本地文件读完；`1` 源无法打开、**RTSP/网络断流（有界重连失败）**、本地文件一帧都没有读到、输入/配置错误。持续性检测状态（VALID/SUSPECT/INVALID/PENDING）在每帧 JSON 中，不用退出码表达；API/标定异常被捕获为 `PENDING`，不崩溃循环。
 - 原生后端诊断隔离：OpenCV/FFmpeg 的 fd 2 在 `open_capture`、`capture.read` 和 `capture.release`（正常退出、重连前、打开失败、Ctrl-C finally）期间都重定向到空设备；网络源若无法建立 open 阶段的隔离则拒绝打开。RTSP URL/凭据不会被 native stderr 泄漏。网络读取失败/重连会通知 watcher 清空标定采样缓冲。argparse 错误只打印固定安全文案。
-- 参数：`--config/--api-url/--model/--api-key-env/--timeout/--max-retries/--max-response-bytes/--max-in-flight/--grid/--min-confidence/--min-consensus/--min-iou/--max-frames/--suspect-confirmations/--min-calibration-frames/--cooldown/--max-attempts/--reconnect-attempts/--camera-id`。旧小位移持久化开关（`--min-roi-delta`/`--no-persist-warp`）已删除。未提供 `--source`/`--reference` 时使用配置的 `source`/`references`。
+- 参数：`--config/--api-url/--model/--api-key-env/--reasoning-effort/--timeout/--max-retries/--max-response-bytes/--max-in-flight/--grid/--min-confidence/--min-consensus/--min-iou/--max-frames/--suspect-confirmations/--min-calibration-frames/--cooldown/--max-attempts/--reconnect-attempts/--camera-id`。旧小位移持久化开关（`--min-roi-delta`/`--no-persist-warp`）已删除。未提供 `--source`/`--reference` 时使用配置的 `source`/`references`。
 
 ## 8. 测试
 
@@ -278,9 +278,9 @@ $files = Get-ChildItem tests/test_vision_*.py | ForEach-Object { $_.FullName }
 .\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider --deselect tests/test_deploy_static.py::test_truenas_custom_app_yamls_are_self_contained
 ```
 
-当前视觉测试结果：**241 passed, 1 skipped**（skip 为当前 Windows 环境不允许创建 symlink 时的 containment 用例；其余用例仍在其他路径验证）。测试覆盖：common 采样空间的平移/分辨率/纵横比、四角投影、canonical 对齐/重启/显式旧参考、局部运动前景/重复纹理/透视不一致、共同内点、退化/镜像/极点单应、姿态分段采样、黑/冻结/低纹理、冷却/成功风暴/单次尝试、--once/断流/EOF、H3b/H3c 检测模式空 ROI/`roi_valid=false`/inconclusive 也不回 VALID（含初始 VALID、VALID 后回退、显式不匹配、局部纹理参考）、H4b 就绪+过期时黑/冻/断流不重试与恢复同姿态重试、H6b 端到端硬截止/慢分段读停止/release 原生日志隔离、H6c 有界 in-flight 与迟到结果隔离、H7b 整文件写入精确历史与伪造历史拒绝、API 重定向/读取超时/总预算/重复 key/超大数字、参考 SHA/清理/路径逃逸/写前快照；`--config` YAML 示例加载/默认值/未知键/类型越界/路径解析/env source/环境变量 API 默认/两 CLI 共用/CLI 优先级/敏感值不回显，以及 H8（margin 实际掩码、YAML/CLI lighting）、H9（无效 API env 修复/无 API watcher 不受阻/最终无效拒绝/两 CLI）、H9b（加载 schema 与最终选中命令语义分离、CLI 修复交叉字段、standalone calibrate 忽略 watch 约束、watch 最终完整校验）、H10（阈值/质量/API 端口与 env 标识符、空 section、alias/深度/节点/实际字节预算、巨大整数、错误链不回显）、M8（非法 source 插值/控制字符/CLI 空值）和 M9（GridSpec 兼容）。测试不依赖真实摄像头、真实 API、真实时间或网络。
+当前视觉测试结果：**249 passed, 1 skipped**（skip 为当前 Windows 环境不允许创建 symlink 时的 containment 用例；其余用例仍在其他路径验证）。测试覆盖：common 采样空间的平移/分辨率/纵横比、四角投影、canonical 对齐/重启/显式旧参考、局部运动前景/重复纹理/透视不一致、共同内点、退化/镜像/极点单应、姿态分段采样、黑/冻结/低纹理、冷却/成功风暴/单次尝试、--once/断流/EOF、H3b/H3c 检测模式空 ROI/`roi_valid=false`/inconclusive 也不回 VALID（含初始 VALID、VALID 后回退、显式不匹配、局部纹理参考）、H4b 就绪+过期时黑/冻/断流不重试与恢复同姿态重试、H6b 端到端硬截止/慢分段读停止/release 原生日志隔离、H6c 有界 in-flight 与迟到结果隔离、H7b 整文件写入精确历史与伪造历史拒绝、API 重定向/读取超时/总预算/重复 key/超大数字、参考 SHA/清理/路径逃逸/写前快照；`--config` YAML 示例加载/默认值/未知键/类型越界/路径解析/env source/环境变量 API 默认/两 CLI 共用/CLI 优先级/敏感值不回显，以及 H8（margin 实际掩码、YAML/CLI lighting）、H9（无效 API env 修复/无 API watcher 不受阻/最终无效拒绝/两 CLI）、H9b（加载 schema 与最终选中命令语义分离、CLI 修复交叉字段、standalone calibrate 忽略 watch 约束、watch 最终完整校验）、H10（阈值/质量/API 端口与 env 标识符、空 section、alias/深度/节点/实际字节预算、巨大整数、错误链不回显）、M8（非法 source 插值/控制字符/CLI 空值）、M9（GridSpec 兼容），以及可选 `reasoning_effort`（请求体存在/缺省、YAML/两 CLI 覆盖、非法值不回显）和默认 transport 读取阶段 `AttributeError`/`IncompleteRead`/`OSError` 安全映射与有限重试。测试不依赖真实摄像头、真实 API、真实时间或网络。
 
-全量（排除既有私有 YAML 用例）结果：**717 passed, 8 skipped, 1 deselected, 1 xfailed**（1 个 Starlette/AnyIO 弃用警告）。未排除时唯一的失败仍是既有私有 `truenas-custom-app.yml` 的 volume 路径断言；本原型不读取也不修改该私有文件。
+全量（排除既有私有 YAML 用例）结果：**725 passed, 8 skipped, 1 deselected, 1 xfailed**（1 个 Starlette/AnyIO 弃用警告）。未排除时唯一的失败仍是既有私有 `truenas-custom-app.yml` 的 volume 路径断言；本原型不读取也不修改该私有文件。
 
 ## 9. 安全与可靠性
 

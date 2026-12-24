@@ -11,7 +11,7 @@
 - 事件列表（转述文字、时间、缩略图、事件片段）；
 - 录像健康状态、保留策略与磁盘水位清理。
 
-> **外部依赖说明**：本镜像**不包含 YOLO，不包含 VLM，也不调用转述模型 API**。人物检测在外部设备上完成；转述文字由外部设备调用它自己的 caption API 得到，然后通过 `POST /api/events` 提交给本服务。NAS 只负责录像、索引、切片、存储、清理、实时预览和网页展示。外部检测设备使用子码流；本容器**录像**使用主码流。实时预览可在 `.env` 中把 `LIVE_RTSP_URL` 指向子码流（推荐）或主码流，由 web 进程按需建立一个额外的 RTSP 连接并转为 HLS。
+> **外部依赖说明**：本镜像**不包含 ultralytics/torch，不包含 VLM 模型，也不直接调用转述模型 API**。人物检测、标定与可选的图片转述由独立的 YOLO 服务（`tools/yolo_monitor`，部署在另一台内网主机）完成；外部检测设备仍可通过 `POST /api/events` 提交事件。NAS Web 只负责录像、索引、切片、存储、清理、实时预览和网页展示，并通过内部 HTTP 代理提供 YOLO 监控页、把事件页已就绪的 clip 转发给该服务重新转述（见“YOLO 监控与事件重新转述”）。外部检测设备使用子码流；本容器**录像**使用主码流。实时预览可在 `.env` 中把 `LIVE_RTSP_URL` 指向子码流（推荐）或主码流，由 web 进程按需建立一个额外的 RTSP 连接并转为 HLS。
 
 ## 架构
 
@@ -436,6 +436,7 @@ Content-Type: application/json
   "person_count": 1,
   "confidence": 0.92,
   "source": "external-yolo",
+  "event_types": ["bed_motion"],
   "thumbnail_base64": "<JPEG/PNG/WebP base64，可省略>"
 }
 ```
@@ -447,7 +448,11 @@ Content-Type: application/json
 - `caption`：转述 API 返回的文字；`caption_json`：结构化转述结果；`model` / `prompt_version`：模型与提示词版本。**这些字段可独立更新**：只提交 `caption_json` 不会把已有的 `caption`/`model` 清空，单独更新 `model` 或 `prompt_version` 也会保留其他字段；
 - 修改 `start` / `end` 会递增事件的 `revision`，并让正在处理旧版本的 Worker 结果失效、按新时间重新生成片段；
 - `thumbnail_base64`：可选，建议外部设备从子码流截取缩略图一起上传；不传时 NAS 会在主码流文件可用后自己截取；
-- `source` / `person_count` / `confidence` 等字段用于展示和追溯。
+- `source` / `person_count` / `confidence` 等字段用于展示和追溯；
+- `camera_id`：必须等于本部署的 `CAMERA_ID`；NAS 不会把事件静默映射到其他物理相机，也不会重命名既有录像目录。YOLO 服务的 `event_camera_id`（默认 `camera1`）应与此一致；`stream_id`（默认 `camera2`）只是 `/stream2` 源标签；
+- `event_types`：可选，只允许 `bed_motion` / `other_person` 列表；旧发送端不带该字段仍兼容。NAS 会校验、持久化并在事件响应和 `raw_json` 中保留（合并事件可同时包含两类）；
+- `caption` / `caption_json` 的写入有来源保护：NAS 记录 `caption_source`（`external` / `manual` / `recaption`）和 `caption_version`。设备重试（包括旧发送端）可更新尚未被人工接管的 caption；人工编辑或重新转述后，后续旧的设备 caption/caption_json 不会覆盖它。完全相同的重试是幂等的（不重复写缩略图/审计）。人工编辑只改 caption，未提供 `caption_json` 时保留旧结构化值；重新转述在服务未返回 `caption_json` 时清空旧结构化值，二者语义有意不同；
+- 事件缩略图超过 NAS 2 MiB 存储限制时会被丢弃而不是让整个事件失败（事件仍入库，可由 NAS 后续从录像生成缩略图）。
 
 API Token：
 
@@ -496,7 +501,7 @@ python scripts/post_event.py --server http://NAS-IP:8080 --event-id demo-1 \
 
 - `clip_status`：`pending`（等待录像/重试中）、`ready`（片段可用）、`failed`（永久失败，`clip_error` 与 `failure_reason` 说明原因）、`disabled`（`EVENT_CLIP_ENABLED=false`）；
 - `thumbnail_status`：`pending`、`ready`、`failed`；外部已提供缩略图时立即为 `ready`（`thumbnail_source=external`），否则等待生成；
-- 其他字段：`revision`、`retry_count`、`next_retry_at_ms`、`last_attempt_ms`、`failure_reason`、`clip_error`、`has_clip`、`has_thumbnail`、`clip_url`、`thumbnail_url`、`clip_start_ms`/`clip_end_ms`（实际片段起止，片段生成后可能因关键帧对齐略有调整）。
+- 其他字段：`revision`、`retry_count`、`next_retry_at_ms`、`last_attempt_ms`、`failure_reason`、`clip_error`、`has_clip`、`has_thumbnail`、`clip_url`、`thumbnail_url`、`clip_start_ms`/`clip_end_ms`（实际片段起止，片段生成后可能因关键帧对齐略有调整）、`event_types`、`caption_source`、`caption_version`。
 
 `GET /api/events` 返回 `{items, limit, offset, total}`（默认 `limit=100`，最大 500；`offset` 翻页；`q` 可按转述文字/外部 ID 搜索）。`GET /api/exports` 返回 `{items, limit, offset, total}`（默认 `limit=50`，最大 200）。
 
@@ -506,12 +511,57 @@ python scripts/post_event.py --server http://NAS-IP:8080 --event-id demo-1 \
 
 - 视频缩略图（右下角叠加片段实际起止时间）；
 - 转述文字；
-- 人物数量、事件日期、片段/缩略图状态；
+- 人物数量、事件日期、合并事件类型（床上活动/其他人进入）、描述来源（人工/重新转述）、片段/缩略图状态；
 - “播放片段”；
 - “在回放中打开”（把毫秒级 A/B 填回主回放页，不再因 700 ms 精度丢失而无法播放）；
 - 事件与导出列表支持分页，可查看超过 200/50 条的历史记录。
 
 事件页和健康状态会自动轮询刷新；页面长时间打开时录像在线/正在录像/磁盘/待处理任务状态也会更新。
+
+## YOLO 监控与事件重新转述
+
+YOLO 检测/标定/可选图片转述由独立的 YOLO 服务（`tools/yolo_monitor`，部署在独立 Debian 主机，使用 **camera2 子码流**）完成。本镜像**不安装 ultralytics/torch**，也不直接连接摄像头或 caption API；NAS Web 只通过内网 HTTP 代理，并把事件 clip 转发给 YOLO 的 `/caption/clip`。YOLO 服务不可达时 YOLO 页显示错误，事件描述仍可手动编辑，重新转述失败会保留旧描述。
+
+**相机 ID 映射**：YOLO 的 `stream_id`（默认 `camera2`）只表示 `/stream2` 源标签；真正 POST 到 NAS 的事件字段是 `camera_id = event_camera_id`（默认 `camera1`）。NAS 保持严格校验 `camera_id == CAMERA_ID`，不做隐式映射、不重命名既有录像目录。YOLO 页显示 YOLO 的 `stream_id`、`event_camera_id` 与本 NAS 的 `CAMERA_ID`，两者不一致时明确警告；请在部署时对齐（YOLO 默认 `event_camera_id=camera1` 即匹配 NAS 默认/现有录像；若确实要把该流记作 `camera2`，需有意把 NAS `CAMERA_ID` 也改为 `camera2`，并接受既有 `camera1` 录像不会自动迁移）。
+
+配置（`.env`；只注入 web/all，不会传给 recorder；`YOLO_SERVICE_TOKEN` 不会进入浏览器、日志或审计详情）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `YOLO_SERVICE_URL` | 空 | 内网 YOLO 服务地址（如 `http://192.168.1.10:8000`）；为空则禁用 |
+| `YOLO_SERVICE_TOKEN` | 空 | YOLO 内部 Bearer Token；为空则禁用。仅服务端使用，不要填进文档/镜像 |
+| `YOLO_SERVICE_TIMEOUT_SECONDS` | `10` | 状态/标定/自动开关的内部请求超时（1–120 秒） |
+| `YOLO_PREVIEW_TIMEOUT_SECONDS` | `5` | 预览请求超时（1–30 秒，可选） |
+| `YOLO_CAPTION_TIMEOUT_SECONDS` | `120` | 重新转述请求超时（1–300 秒，可选） |
+
+`YOLO_SERVICE_URL` 与 `YOLO_SERVICE_TOKEN` 必须同时设置；只设置其中一个时按“未配置”处理，YOLO 页显示未配置且不发任何内部请求。`.env.example` 中这两项默认留空，仅以注释给出示例，直接复制示例不会启用 YOLO 或带入可用凭据；若 YOLO 超时变量不是数字，会回退到上述安全默认值而不是阻止 NAS 启动。两份公开 Compose 的 web/all 服务已注入前三个变量；可选超时未显式传递，使用代码默认值（如需修改可自行加入对应服务 environment）。若 YOLO 服务调用 Vision API 生成提案较慢，请把 `YOLO_SERVICE_TIMEOUT_SECONDS` 调到大于其 `vision.timeout`（例如 45）。`truenas-custom-app*.yml` 是私有部署文件，本仓库不自动修改；使用 Custom App 时请在 web 的 environment 中手动加入这三个变量（Token 用部署密钥）。
+
+YOLO 页签（登录后可见）提供：
+
+- **状态**：YOLO 进程/模型/pose 模型/设备/相机连接/最近帧（含 `latest_frame_id`/帧龄）/stream ID/事件摄像头 ID/NAS `CAMERA_ID`/转述模型/NAS 事件上报/自动重标状态，以及脱敏后的最近错误；服务器端参考帧路径不会回显到浏览器。事件摄像头 ID 与 NAS `CAMERA_ID` 不一致时显示明确警告。
+- **预览**：camera2 最近帧（含 YOLO 人体框和当前 ROI）由服务端叠加；可切换查看 pending 提案参考帧。pending 预览显式携带 `proposal_id` 请求 YOLO `/preview?variant=pending&proposal_id=...`，使用该提案自己的参考帧而非最新帧；若提案已变化/消失/参考帧失效，YOLO 返回 409，界面会刷新提案列表并提示重新查看。预览响应为 `image/jpeg`，NAS 只接受上游精确 200、`image/jpeg` 且 JPEG 魔数的响应，带 `private, no-store`，**不会缓存为 public**。普通 current 预览不创建帧租约；若服务返回 `X-Yolo-Frame-Stale: 1`，NAS 会转发给界面（陈旧/断流预览不能用于手动标定）。只有“抓取当前帧”调用 `POST /api/yolo/preview/lease`（代理到 YOLO `GET /preview?variant=current&lease_seconds=30`），返回 `X-Yolo-Frame-Id`（当前为 `lease:<epoch>:<seq>` 不透明字符串）、`X-Yolo-Frame-Lease: 1` 与 TTL；陈旧/断流时 lease 返回 409，不创建租约。
+- **手动标定**：先点击“抓取当前帧”（或“重新抓取”）调用 `POST /api/yolo/preview/lease`，界面等待该 JPEG 真正 `load`/解码成功（并核对请求与 lease 身份）后才把 lease 标为 active 并允许画框/保存；加载中只显示“正在加载冻结帧”，不能画框。抓取后会暂停 YOLO 预览轮询，然后在这个冻结画面上按住拖动绘制床区（`bed_roi`）、主人物（`person_roi`）和可选的其他人物（`other_person_roi`）。`POST /api/yolo/calibration/manual` 与 YOLO `/calibration/manual` 都**要求字符串 `frame_id`**（缺失/非法为 422；不接受数字、路径、控制字符或空值）；YOLO 的 lease `frame_id` 是带每进程随机 epoch 的字符串，每次抓取唯一；服务重启后旧 epoch/旧租约 ID 会被拒绝，同一源帧重复租用也不复用旧 ID。等待期间采集继续产生的更新帧不会替换已冻结帧；过期/已消费/断流或 `X-Yolo-Frame-Stale` 后 YOLO 返回 409/410，界面提示“重新抓取”，不会静默使用新帧。加载失败、过期、断流、切到 pending/离开页签也会清除 active 并禁止保存。点击“保存并应用”即人工确认并直接成为 current；pending 参考帧视图不能用于手动标定。不提供也不转发 `door_roi`。
+- **API 标定与待确认提案**：点击“API 生成建议”只生成 pending 提案；若已有 pending，YOLO 返回 409，需先确认/拒绝。pending 带不可复用 `proposal_id`/`base_version`/`auto_generation`；UI 必须先用 `proposal_id` 加载并渲染该 pending 的参考帧（记录已加载的 proposal ID），确认/拒绝按钮仅在已加载同一 proposal 时可用，并携带该 `proposal_id`；状态轮询出现新 proposal 或参考帧未加载完成时不能确认，提案变化/过期返回 409 并提示重新查看。自动开关或 current 变化后的迟到提案不会自动应用。自动重标定开关开启后，相机位移触发的 API 提案仍然只是 pending，不能自动覆盖 current。
+- **轮询节制**：状态每 10 秒、预览每 5 秒，仅在 YOLO 页签处于激活且页面可见时请求；页面隐藏或离开时停止，`pagehide` 时清理定时器与预览对象 URL。预览由 YOLO 服务复用后台最近帧，不会为每个轮询新建 RTSP 连接。
+
+事件页每个事件新增“编辑描述”按钮：可编辑并保存 `caption`（`POST /api/events/{event_id}/caption`），不会调用外部 API，也不改事件时间、片段或缩略图。人工编辑会设置 `caption_source=manual` 并递增 `caption_version`；未提供 `caption_json` 时保留旧结构化值。该版本同时用于阻止设备旧重试覆盖人工描述，并作为重新转述的并发校验。对于 clip 已 `ready` 的事件，同一对话框提供“重新转述”：
+
+- 可选填写片段内起止（秒，转换为 `start_ms`/`end_ms`）；两者都留空表示整个事件 clip，只填一侧时另一侧按片段边界处理（只填结束必须大于 0）。
+- NAS 从数据库记录解析 clip、校验文件位于 `EVENT_DIR` 内后，以 multipart（字段名 `file`）转发到 YOLO `/caption/clip`。请求开始时记录事件 `revision`、clip 路径/状态/起止、文件大小/mtime 与 `caption_version`；YOLO 返回后只有这些仍匹配才条件更新。期间事件时间/clip/revision 变化、clip 文件被替换或另一会话编辑描述时返回 409，保留新值并要求重新查看。
+- 成功更新 `caption` 并设置 `caption_source=recaption`/递增 `caption_version`；若服务返回 `caption_json` 也一并更新，否则清空旧结构化值，避免与新描述不一致。失败保留旧描述并返回明确错误。因此 `caption_json` 缺省语义是：人工编辑保留、重新转述清空（服务返回时则采用服务值）。
+- caption 模型未配置时 YOLO 返回 503，界面显示错误；手动编辑仍可用。YOLO 未配置、服务不可达或 clip 未就绪也分别返回明确错误，不会崩溃或泄露 Token/内部路径。
+- 重新转述不修改检测/片段起止时间、`revision` 或缩略图；clip 文件路径只存在于服务端。为限制资源滥用，单个重转述 clip 上限 128 MiB，`caption` 上限 4000 字符、`caption_json` 上限 32 KiB。
+
+代理路由（全部要求登录会话；所有 POST 还需要 `X-Requested-With: XMLHttpRequest`）：
+
+- `GET /api/yolo/status`、`GET /api/yolo/preview`（只读，不写审计；未配置时 status 返回 `configured:false`，内部服务不可达返回 502/503）
+- `POST /api/yolo/calibration/api`、`/calibration/manual`（必须带 lease 字符串 `frame_id`）、`/calibration/confirm`、`/calibration/reject`、`/api/yolo/auto-recalibrate`
+- `POST /api/yolo/preview/lease`（抓取并冻结手动标定帧；只读预览不会创建租约）
+- `POST /api/events/{event_id}/caption`、`POST /api/events/{event_id}/recaption`
+
+所有写操作在 NAS 侧审计：`yolo.calibration.api`、`yolo.calibration.manual`、`yolo.calibration.confirm`、`yolo.calibration.reject`、`yolo.auto_recalibrate`、`event.caption`、`event.recaption`。审计不保存 caption 自由文本、clip 路径、YOLO Token 或服务 URL；失败路径也记录安全原因。YOLO 服务返回的响应在代理时递归去除 `path`/`*_path`、`*base64*` 和凭据类字段，字符串中的已配置 Token/URL 会被脱敏。
+
+> 本阶段只完成 NAS Web 代理、界面与测试；真实 YOLO 模型下载、GPU/CUDA 驱动、Debian 部署与真实摄像头验证属于后续步骤。新增 Web 测试使用 fake YOLO HTTP，不连接真实 YOLO 服务/API/摄像头。
 
 ## 健康监控
 
@@ -640,12 +690,17 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 | `IMAGE_TAG` | `latest` | 镜像标签；回滚可设为某个 commit 的完整 SHA |
 | `RTSP_URL` | 空 | recorder 必需；仅传给 recorder/all |
 | `LIVE_RTSP_URL` | 空（回退到 `RTSP_URL`） | web 实时预览源；Compose 只传给 web/all，建议使用摄像头子码流 |
-| `CAMERA_ID` | `camera1` | 摄像头 ID |
+| `CAMERA_ID` | `camera1` | 摄像头/事件 ID；需与 YOLO 的 `event_camera_id` 一致（不自动映射或重命名目录） |
 | `CAMERA_NAME` | `室内监控` | 网页显示名 |
 | `DATA_DIR` | `/data` | 容器内数据目录 |
 | `DATA_HOST_PATH` | `./data` | Compose 中 NAS 主机目录 |
 | `WEB_PORT` | `8080` | 主机暴露端口（容器内固定 8080） |
 | `API_TOKEN` | 空 | `POST /api/events` 的 Bearer Token；仅传给 web/all |
+| `YOLO_SERVICE_URL` | 空 | 可选内网 YOLO 服务地址；与 Token 同时为空/只设置一个时禁用 YOLO 功能；仅 web/all |
+| `YOLO_SERVICE_TOKEN` | 空 | 可选 YOLO 内部 Bearer Token；仅服务端使用，不返回浏览器/不写日志；仅 web/all |
+| `YOLO_SERVICE_TIMEOUT_SECONDS` | `10` | YOLO 状态/标定/自动开关请求超时（1–120 秒）；仅 web/all |
+| `YOLO_PREVIEW_TIMEOUT_SECONDS` | `5` | YOLO 预览请求超时（1–30 秒，可选） |
+| `YOLO_CAPTION_TIMEOUT_SECONDS` | `120` | 重新转述请求超时（1–300 秒，可选） |
 | `AUTH_SESSION_TTL_SECONDS` | `604800` | 登录会话有效期（秒，300–2592000，默认 7 天）；仅 web/all |
 | `AUTH_COOKIE_SECURE` | `false` | 会话 cookie 的 `Secure` 属性；HTTPS 反向代理后应设为 `true`；仅 web/all |
 | `AUTH_MAX_FAILED_ATTEMPTS` | `10` | 同一客户端 IP + 用户名在锁定窗口内允许的最大失败次数（1–100） |
@@ -734,7 +789,7 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 - 浏览器只保存会话令牌（`tpl_session` cookie）：`HttpOnly`、`SameSite=Lax`、`Path=/`、`Max-Age=AUTH_SESSION_TTL_SECONDS`；`AUTH_COOKIE_SECURE=true` 时额外带 `Secure`。数据库 `auth_sessions` 只存令牌的 SHA-256 哈希。退出登录、会话过期、修改/重置密码、删除用户后，相应会话立即失效；修改自己的密码只保留当前会话。密码修改与“撤销其他会话”在同一 SQLite 写事务内提交；登录在插入会话前会再次确认刚验证的密码哈希未变化；重置他人密码、删除用户同样在事务内撤销会话。`POST /api/users/{id}/password` 拒绝当前用户（请用 `/api/me/password` 并校验当前密码）。
 - 密码只存 PBKDF2-HMAC-SHA256 哈希（随机盐、210000 次迭代、常量时间比较），登录/用户 API 不返回哈希；登录失败按“客户端 IP + 用户名”做内存限流（`AUTH_MAX_FAILED_ATTEMPTS`/`AUTH_LOCKOUT_SECONDS`），超限返回 429。每次登录先原子预占尝试额度，避免并发请求绕过预检查；被阻止（429）的审计按 60 秒时间桶聚合（首条立即写入、计数在桶滚动/进程退出时更新），不会每个 429 都写库。未知用户与错误密码返回同一 401 文案，未知用户也会执行一次等成本校验，避免明显的用户枚举。
 - 修改状态的请求（`POST`/`PUT`/`PATCH`/`DELETE`）除 `POST /api/events` 外都必须携带 `X-Requested-With: XMLHttpRequest`，否则返回 403；登录、首次设置、退出也适用。前端脚本已自带该头；直接调用 API 时请加上，应用不开放 CORS。
-- 行为审计写入 SQLite `audit_logs`：`auth.setup`、`auth.login.success`、`auth.login.failure`、`auth.login.blocked`、`auth.logout`、`user.create`、`user.delete`、`user.password.change`、`user.password.reset`、`rescan`、`play.start`、`play.stop`、`live.start`、`live.stop`、`export.create`、`export.download`、`event.ingest`、`event.list`、`event.view`、`event.clip`、`segment.list`。其中 `event.list` / `segment.list` 只在列表请求带查询参数 `audit=1`（用户主动打开或刷新列表）时记录；前端每 15 秒的 quiet 轮询不带该参数，不产生日志。不会记录 `/api/health`、`/api/info`、`/api/status`、`/api/live` 状态轮询、`/api/exports` 列表轮询、不带 `audit=1` 的 `/api/events` / `/api/segments` 列表轮询、缩略图、HLS/直播分片、`/api/audit-logs` 查看、`/api/users` 列表、`/api/me`、静态资源和文档请求；不记录密码、Token、Cookie、RTSP URL、完整 caption、原始 User-Agent（只存哈希）或 `event.ingest` 的外部自由文本 `source`/`external_id`（只保留内部事件 ID、camera_id、created/revision）。登录失败的 target 只保留合法且非保留的用户名，否则记 `invalid`；读取类审计的 detail 记录实际 HTTP 状态码。
+- 行为审计写入 SQLite `audit_logs`：`auth.setup`、`auth.login.success`、`auth.login.failure`、`auth.login.blocked`、`auth.logout`、`user.create`、`user.delete`、`user.password.change`、`user.password.reset`、`rescan`、`play.start`、`play.stop`、`live.start`、`live.stop`、`export.create`、`export.download`、`event.ingest`、`event.list`、`event.view`、`event.clip`、`event.caption`、`event.recaption`、`yolo.calibration.api`、`yolo.calibration.manual`、`yolo.calibration.confirm`、`yolo.calibration.reject`、`yolo.auto_recalibrate`、`segment.list`。其中 `event.list` / `segment.list` 只在列表请求带查询参数 `audit=1`（用户主动打开或刷新列表）时记录；前端每 15 秒的 quiet 轮询不带该参数，不产生日志。完全相同的 `event.ingest` 重试不产生新的缩略图文件或审计行；同一 `(camera_id, external_id)` 的并发请求在 NAS 进程内按事件键串行化（覆盖缩略图保存、DB upsert 与审计的整个副作用路径），因此并发重放也只写一次缩略图和一条业务审计；真正不同的内容仍按旧 sender 语义更新并审计。不会记录 `/api/health`、`/api/info`、`/api/status`、`/api/yolo/status`、`/api/yolo/preview`、`/api/live` 状态轮询、`/api/exports` 列表轮询、不带 `audit=1` 的 `/api/events` / `/api/segments` 列表轮询、缩略图、HLS/直播分片、`/api/audit-logs` 查看、`/api/users` 列表、`/api/me`、静态资源和文档请求；不记录密码、Token、Cookie、RTSP URL、完整 caption、YOLO Token/服务 URL、clip 路径、原始 User-Agent（只存哈希）或 `event.ingest` 的外部自由文本 `source`/`external_id`（只保留内部事件 ID、camera_id、created/revision）。登录失败的 target 只保留合法且非保留的用户名，否则记 `invalid`；读取类审计的 detail 记录实际 HTTP 状态码。
 - 审计边界：成功的高价值业务动作记录；安全相关拒绝（重复用户名、删除自己/最后用户、本人重置、错误当前密码、设备 Bearer 失败）记录 `success=false` 及固定原因类别；未纳入审计动作表的普通业务/校验异常（媒体缺失、区间错误等）不逐条记录。已纳入读取动作表的事件查看/clip/导出下载等即使失败也记录，并在 detail 中带实际状态码和 `success`。审计写入是 best-effort：使用约 1 秒的短数据库 busy timeout，失败只写 Python 日志并累计到 `/api/health` 的 `audit_write_failures`，不影响业务响应。
 - `GET /api/audit-logs` 支持 `limit`（默认 50、最大 200）、`offset`、`action`、`actor`、`since`、`until` 筛选；所有登录用户可查看“行为日志”页。日志查看本身不写日志。`AUDIT_LOG_RETENTION_DAYS > 0` 时由保留任务按天清理；过期会话也会在保留任务中清理。
 - 登录失败限流计数保存在 Web 进程内存中（重启清零，当前只支持单个 Web 容器，不跨实例共享）。应用按直接连接的客户端地址计数；如果部署在反向代理后，代理需要自行做额外限流/访问控制，否则所有客户端可能共用一个 IP。
@@ -746,6 +801,7 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 - 需要会话/认证交互的响应带 `Cache-Control: private, no-store`；请在反向代理/CDN 层不要覆盖或共享缓存这些响应（公开静态 CSS/JS/HLS 资源默认 `Cache-Control: no-cache`，由浏览器重新验证）。不要把 `8080` 直接暴露到公网；如需远程访问，请在前方增加 HTTPS 反向代理、统一身份认证/访问控制和额外的登录限流，并在 `.env` 设置 `AUTH_COOKIE_SECURE=true`。`AUTH_COOKIE_SECURE` 为 `false` 时，会话 cookie 可能经明文 HTTP 传输。
 - 首次 `setup`（`users` 表为空时）无需登录即可创建第一个用户；请在部署完成后尽快打开页面完成初始化，或在初始化前用防火墙/反向代理限制访问来源。
 - `API_TOKEN` 仅用于 `POST /api/events`，不用于 Web 登录；未设置时该事件接口不鉴权。`/api/info` 只报告是否已配置 Token，不返回 Token 本身。`API_TOKEN`、会话 Cookie 和 RTSP 密码不应写入 URL、日志或文档。
+- `YOLO_SERVICE_TOKEN` 仅用于 NAS 服务端到内网 YOLO 服务的代理请求；浏览器只携带 NAS 会话，永远拿不到该 Token。YOLO 页面与代理路由仍要求 NAS 登录会话，写操作还需要 CSRF 标记；YOLO 服务 URL 若带 userinfo 会被忽略，代理错误和审计只使用脱敏文本。预览/提交的个人图像不进入仓库，也不写入日志。
 - 密码使用 PBKDF2-HMAC-SHA256（随机盐、210000 次迭代）；会话令牌在数据库中只保存 SHA-256 哈希。不要把数据库文件或 `.env` 交给不可信的人。
 - RTSP 密码、API Token 不写入代码、文档或日志；recorder 日志与 `last_error` 会脱敏 RTSP URL；健康检查脚本不输出 `last_error` 或 RTSP URL。行为日志不记录密码、Token、Cookie、RTSP URL、完整 caption 或会话令牌。
 - `.env` 已被 `.gitignore` 忽略；不要提交真实 `.env`。`.env.example` 中只有占位符，请勿填入真实凭据。认证/账号等接口的 FastAPI 校验错误只返回 `loc`/`msg`/`type`，不回显提交的 `input`；`AUDIT_LOG_RETENTION_DAYS` 等浮点配置遇到 NaN/Inf 会回退到安全默认值。
@@ -759,7 +815,7 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 - 实时预览和录像各占一个摄像头 RTSP 连接；`LIVE_RTSP_URL` 未配置时首页显示“实时预览未配置”，A/B 回放仍可用；
 - 实时预览依赖浏览器 HLS 与 H.264 转码；`LIVE_TRANSCODE=false` 时浏览器需要能解码源码流（例如 HEVC）；
 - 分片缩略图是首次访问时按需用 FFmpeg 抽帧生成的，4K 分片可能需要短暂等待；生成结果缓存后返回；
-- 不包含人物检测（YOLO）和 VLM 调用；caption API 是外部服务，由外部设备调用；本镜像只接收已生成的转述结果；
+- 本镜像不包含 ultralytics/torch、VLM 模型或直接 caption API 调用；YOLO 检测/标定/转述依赖独立的 YOLO 服务。该服务未配置或不可达时 YOLO 页显示错误；事件仍可手动编辑描述，重新转述失败保留旧描述；
 - 登录用户没有角色/权限区分：任意已登录用户都可以管理用户、重置密码、查看行为日志；不适合需要按人员隔离审计日志或操作权限的场景；
 - 登录失败限流是单 Web 进程内存计数，进程重启后清零，也不跨容器/实例共享；按直接客户端 IP + 用户名计数，反向代理后可能所有用户共用代理 IP；
 - 首次 setup 在 `users` 为空时公开，请部署后立即创建第一个用户；没有邮件/自助找回密码功能，只有单个用户且忘记密码时需要运维在数据库层面处理；
@@ -793,7 +849,8 @@ entrypoint 不再只启动录像子进程就不管：它会持续监视录像子
 - 镜像内 Debian Bookworm 的 FFmpeg 5.1 系列与本地测试所用 FFmpeg 版本的行为差异（concat duration/seek、HEVC、G.711 转 AAC、缩略图回退等）；本地验证不能完全代替镜像内验证；
 - 24 小时以上连续录像、强制断电/容器强杀后的文件可读性、288 文件/天长期运行下的增量索引与保留清理效果；
 - fMP4 模式（`RECORD_FMP4=true`）未验证，默认关闭；
-- 磁盘写满、ZFS 快照占用、挂载临时失效时的保留/索引保护行为。
+- 磁盘写满、ZFS 快照占用、挂载临时失效时的保留/索引保护行为；
+- 真实 YOLO 服务/模型/GPU(CUDA) 与 camera2 子码流集成、真实标定 API 建议/相机位移自动提案、真实 caption API 与 GPU 推理性能；Web 侧只用 fake YOLO HTTP 测试覆盖代理、审计、错误降级与重新转述流程，未连接真实 YOLO/API/摄像头。
 
 已在本机完成的验证（无 Docker）：
 
@@ -822,10 +879,13 @@ python -m uvicorn app.web:app --host 0.0.0.0 --port 8080
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest
+# 按仓库约定排除私有 TrueNAS YAML 的静态断言；其余全量测试应全部通过
+python -m pytest --deselect tests/test_deploy_static.py::test_truenas_custom_app_yamls_are_self_contained
 ```
 
 测试覆盖录像音频模式、状态文件、concat 时长/缺口/重叠/导出校验、事件幂等/修订/队列公平性、索引失效与恢复、健康接口、分页、保留策略等；本机没有 Docker 时，Docker/Compose 相关项只做 YAML/脚本静态验证并在测试输出中标注跳过，不声称已运行容器。
+
+YOLO Web 集成测试位于 `tests/test_yolo_web*.py`：使用 fake YOLO HTTP 服务覆盖状态/预览/lease 帧冻结（load 成功前不可画框、慢解码/过期/断流清除 active）/手动与 API 标定（包括 `proposal_id`、pending 参考帧与 leased `frame_id` 绑定）/确认/拒绝/自动开关、未登录/CSRF/审计、YOLO 不可达、事件类型持久化、旧发送端重试不覆盖人工描述与缩略图幂等、同事件并发重放只写一次缩略图/审计、事件描述编辑与重新转述 CAS（clip 未就绪/已就绪、caption API 缺失、YOLO 失败、成功、事件变化/另一会话编辑冲突）；另有真实 NAS ASGI→真实 YOLO ASGI（fake 采集帧）的 lease/断流端到端回归；不连接真实 YOLO 服务/API/摄像头。
 
 测试需要 PATH 中有 FFmpeg/FFprobe；HEVC 相关用例还要求 FFmpeg 带 libx265，否则自动跳过。默认不依赖真实摄像头、网络或 Docker。真实 RTSP 录制、硬杀恢复与孤儿清理用例默认跳过；把 `RTSP_TEST_DIR` 指向包含 `mediamtx` 可执行文件及 `alaw.mkv`/`mulaw.mkv`/`aac.mkv`/`noaudio.mkv` 样本的目录后可启用（测试只在本机回环地址起临时 RTSP 源，不访问真实摄像头）。Windows 下 tasklist/taskkill 相关用例只在 Windows 运行；Linux `/proc` 归属判定与 SIGTERM 行为仍需在目标容器/主机验证。
 

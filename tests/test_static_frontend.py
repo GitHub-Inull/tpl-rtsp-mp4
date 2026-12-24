@@ -96,6 +96,7 @@ def test_tabs_include_segments_events_users_and_audit(page):
         ('playback', '回放与导出'),
         ('segments', '分片'),
         ('events', '事件'),
+        ('yolo', 'YOLO 监控'),
         ('users', '用户'),
         ('audit', '行为日志'),
     ]
@@ -103,7 +104,8 @@ def test_tabs_include_segments_events_users_and_audit(page):
     assert page.elements['segments-count'] is not None
     assert {'tab-segments', 'segment-grid', 'segments-empty',
             'segments-prev', 'segments-next', 'segments-page-info'} <= page.elements.keys()
-    assert {'tab-users', 'tab-audit'} <= page.elements.keys()
+    assert {'tab-users', 'tab-audit', 'tab-yolo', 'yolo-preview',
+            'yolo-draw-target', 'yolo-confirm', 'yolo-reject'} <= page.elements.keys()
 
 
 def test_live_default_button_and_playback_wiring(page):

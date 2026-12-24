@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS events (
     thumbnail_source TEXT,
     caption TEXT,
     caption_json TEXT,
+    caption_source TEXT,
+    caption_version INTEGER NOT NULL DEFAULT 0,
+    event_types TEXT,
     model TEXT,
     prompt_version TEXT,
     person_count INTEGER,
@@ -169,6 +172,9 @@ MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("next_retry_at_ms", "INTEGER"),
         ("last_attempt_ms", "INTEGER"),
         ("failure_reason", "TEXT"),
+        ("caption_source", "TEXT"),
+        ("caption_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("event_types", "TEXT"),
     ],
     "export_jobs": [
         ("actual_start_ms", "INTEGER"),
@@ -649,6 +655,9 @@ class Database:
         "thumbnail_source",
         "caption",
         "caption_json",
+        "caption_source",
+        "caption_version",
+        "event_types",
         "model",
         "prompt_version",
         "person_count",
@@ -672,7 +681,13 @@ class Database:
         "person_count",
         "confidence",
         "source",
+        "event_types",
     )
+    # Caption is protected by caption_source/caption_version instead of the
+    # generic provided-field loop; a device retry must not overwrite a human
+    # caption edit.
+    _EVENT_CAPTION_INPUTS = ("caption", "caption_json")
+    _EVENT_CAPTION_LOCKED_SOURCES = ("manual", "recaption")
 
     _EVENT_UPDATABLE = {
         "external_id",
@@ -689,6 +704,9 @@ class Database:
         "thumbnail_source",
         "caption",
         "caption_json",
+        "caption_source",
+        "caption_version",
+        "event_types",
         "model",
         "prompt_version",
         "person_count",
@@ -722,6 +740,23 @@ class Database:
             "thumbnail_source": "external" if data.get("thumbnail_path") else None,
             "caption": data.get("caption"),
             "caption_json": data.get("caption_json"),
+            "caption_source": data.get("caption_source")
+            or (
+                "external"
+                if data.get("caption") is not None
+                or data.get("caption_json") is not None
+                else None
+            ),
+            "caption_version": int(
+                data.get("caption_version")
+                or (
+                    1
+                    if data.get("caption") is not None
+                    or data.get("caption_json") is not None
+                    else 0
+                )
+            ),
+            "event_types": data.get("event_types"),
             "model": data.get("model"),
             "prompt_version": data.get("prompt_version"),
             "person_count": data.get("person_count"),
@@ -745,17 +780,21 @@ class Database:
     ) -> dict[str, Any]:
         """Atomically insert or update an externally reported event.
 
-        Returns ``{"id", "created", "row", "previous_thumbnail_path"}``.
+        Returns ``{"id", "created", "changed", "row", "previous_thumbnail_path"}``.
+        An identical retry returns ``changed=False`` without rewriting rows or
+        updating ``updated_at_ms``.
 
         Uses ``BEGIN IMMEDIATE`` so two concurrent requests with the same
         ``(camera_id, external_id)`` serialise: the second one sees the row
         written by the first and updates it instead of raising IntegrityError.
 
         ``provided`` names the optional request fields that were explicitly
-        present in the payload (even when null); each of caption / caption_json
-        / model / prompt_version / person_count / confidence / source is
-        updated independently. When ``provided`` is None, non-None values are
-        treated as provided.
+        present in the payload (even when null); metadata fields are updated
+        independently.  Caption/caption_json are additionally protected by
+        ``caption_source``: once the NAS marks them manual/recaption, device
+        retries can no longer overwrite them.  The internal
+        ``caption_version`` increments whenever caption ownership/contents
+        change and is the CAS token for human edits and re-captioning.
 
         A change to the event's detection start/end increments ``revision``,
         resets clip/thumbnail state and clears retry state, which invalidates
@@ -804,17 +843,41 @@ class Database:
                         return {
                             "id": event_id,
                             "created": True,
+                            "changed": True,
                             "row": dict(row) if row else values,
                             "previous_thumbnail_path": None,
                         }
 
                     event_id = str(existing["id"])
                     previous_thumbnail = existing["thumbnail_path"]
-                    fields: dict[str, Any] = {"updated_at_ms": now}
+                    fields: dict[str, Any] = {}
                     if "raw_json" in data:
                         fields["raw_json"] = data["raw_json"]
 
+                    # Caption is a human-owned field after a manual edit or an
+                    # explicit re-caption.  A device retry (old sender: no
+                    # caption_source/caption_version) may update it only while
+                    # it is still external, and only when the value changes.
+                    if any(key in provided_set for key in self._EVENT_CAPTION_INPUTS):
+                        if (existing["caption_source"] or "") not in self._EVENT_CAPTION_LOCKED_SOURCES:
+                            desired_caption: dict[str, Any] = {}
+                            if "caption" in provided_set:
+                                desired_caption["caption"] = data.get("caption")
+                            if "caption_json" in provided_set:
+                                desired_caption["caption_json"] = data.get("caption_json")
+                            if any(
+                                existing[key] != value
+                                for key, value in desired_caption.items()
+                            ):
+                                fields.update(desired_caption)
+                                fields["caption_source"] = "external"
+                                fields["caption_version"] = (
+                                    int(existing["caption_version"] or 0) + 1
+                                )
+
                     for key in self._EVENT_OPTIONAL_INPUTS:
+                        if key in self._EVENT_CAPTION_INPUTS:
+                            continue
                         if key in provided_set:
                             fields[key] = data.get(key)
 
@@ -855,8 +918,27 @@ class Database:
                             }
                         )
 
-                    updates = [f"{key} = ?" for key in fields]
-                    values = list(fields.values())
+                    changed_fields = {
+                        key: value
+                        for key, value in fields.items()
+                        if existing[key] != value
+                    }
+                    if not changed_fields:
+                        conn.execute("COMMIT")
+                        row = conn.execute(
+                            "SELECT * FROM events WHERE id = ?", (event_id,)
+                        ).fetchone()
+                        return {
+                            "id": event_id,
+                            "created": False,
+                            "changed": False,
+                            "row": dict(row) if row else existing,
+                            "previous_thumbnail_path": None,
+                        }
+
+                    changed_fields["updated_at_ms"] = now
+                    updates = [f"{key} = ?" for key in changed_fields]
+                    values = list(changed_fields.values())
                     values.append(event_id)
                     conn.execute(
                         f"UPDATE events SET {', '.join(updates)} WHERE id = ?",
@@ -874,6 +956,7 @@ class Database:
                     return {
                         "id": event_id,
                         "created": False,
+                        "changed": True,
                         "row": dict(row) if row else existing,
                         "previous_thumbnail_path": prev,
                     }
@@ -963,6 +1046,99 @@ class Database:
             values.append(event_id)
             conn.execute(f"UPDATE events SET {', '.join(updates)} WHERE id = ?", values)
             conn.commit()
+        finally:
+            conn.close()
+
+    def update_event_caption_manual(
+        self,
+        event_id: str,
+        caption_text: str | None,
+        caption_json_text: str | None = None,
+        *,
+        update_caption_json: bool = False,
+    ) -> dict[str, Any] | None:
+        """Apply a human caption edit and advance the caption version.
+
+        The event timeline revision is deliberately untouched: a caption edit
+        must not invalidate a ready clip or make the worker regenerate media.
+        Concurrent re-captioning uses ``caption_version`` as its CAS token.
+        """
+        fields: dict[str, Any] = {
+            "caption": caption_text,
+            "caption_source": "manual",
+        }
+        if update_caption_json:
+            fields["caption_json"] = caption_json_text
+        updates = [f"{key} = ?" for key in fields]
+        values = list(fields.values())
+        updates.append("caption_version = caption_version + 1")
+        updates.append("updated_at_ms = ?")
+        values.append(now_ms())
+        values.append(str(event_id))
+        conn = self.connect()
+        try:
+            conn.execute(
+                f"UPDATE events SET {', '.join(updates)} WHERE id = ?",
+                values,
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (str(event_id),)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def update_event_caption_recaption_cas(
+        self,
+        event_id: str,
+        caption_text: str,
+        caption_json_text: str | None,
+        *,
+        expected_revision: int,
+        expected_caption_version: int,
+        expected_clip_path: str,
+        expected_clip_start_ms: int | None,
+        expected_clip_end_ms: int | None,
+    ) -> bool:
+        """Conditionally replace a caption after re-captioning.
+
+        The write only succeeds while the event still has the same timeline
+        revision, caption version, ready clip identity and clip bounds that
+        were observed before the YOLO request.  A concurrent detection-time
+        update, clip replacement or another caption edit therefore keeps the
+        newer value and lets the route return 409.
+        """
+        conn = self.connect()
+        try:
+            cur = conn.execute(
+                """
+                UPDATE events
+                   SET caption = ?,
+                       caption_json = ?,
+                       caption_source = 'recaption',
+                       caption_version = caption_version + 1,
+                       updated_at_ms = ?
+                 WHERE id = ?
+                   AND revision = ?
+                   AND caption_version = ?
+                   AND clip_status = 'ready'
+                   AND clip_path IS ?
+                   AND clip_start_ms IS ?
+                   AND clip_end_ms IS ?
+                """,
+                (
+                    caption_text,
+                    caption_json_text,
+                    now_ms(),
+                    str(event_id),
+                    int(expected_revision),
+                    int(expected_caption_version),
+                    expected_clip_path,
+                    expected_clip_start_ms,
+                    expected_clip_end_ms,
+                ),
+            )
+            conn.commit()
+            return cur.rowcount == 1
         finally:
             conn.close()
 

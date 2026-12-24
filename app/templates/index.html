@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RTSP Archive</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261223a">
+  <link rel="stylesheet" href="/static/style.css?v=20261224c">
   <script src="/static/hls.min.js"></script>
 </head>
 <body>
@@ -31,6 +31,7 @@
     <button class="tab active" data-tab="playback">回放与导出</button>
     <button class="tab" data-tab="segments">分片</button>
     <button class="tab" data-tab="events">事件</button>
+    <button class="tab" data-tab="yolo">YOLO 监控</button>
     <button class="tab" data-tab="users">用户</button>
     <button class="tab" data-tab="audit">行为日志</button>
   </nav>
@@ -207,6 +208,148 @@
       </div>
     </section>
 
+    <section id="tab-yolo" class="tab-panel" hidden>
+      <div class="card yolo-status-card">
+        <div class="card-head">
+          <div>
+            <h2>YOLO 监控</h2>
+            <p class="section-note muted">camera2 子码流由独立 YOLO 服务检测；NAS 只通过内部代理访问，不安装 torch/ultralytics。</p>
+          </div>
+          <button id="refresh-yolo" class="text-button" type="button">刷新</button>
+        </div>
+        <div class="yolo-state-row">
+          <span id="yolo-state-dot" class="dot"></span>
+          <span id="yolo-state-text" class="yolo-state-text">尚未连接</span>
+        </div>
+        <div class="health-grid yolo-status-grid">
+          <div class="health-item">
+            <span class="health-label">模型</span>
+            <span class="health-value" id="yolo-model">—</span>
+            <span class="health-sub" id="yolo-model-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">设备</span>
+            <span class="health-value" id="yolo-device">—</span>
+            <span class="health-sub" id="yolo-device-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">相机</span>
+            <span class="health-value" id="yolo-camera">—</span>
+            <span class="health-sub" id="yolo-camera-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">最近帧</span>
+            <span class="health-value" id="yolo-last-frame">—</span>
+            <span class="health-sub" id="yolo-last-frame-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">流 ID（源）</span>
+            <span class="health-value" id="yolo-stream-id">—</span>
+            <span class="health-sub" id="yolo-stream-id-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">YOLO 事件摄像头 ID</span>
+            <span class="health-value" id="yolo-event-camera">—</span>
+            <span class="health-sub" id="yolo-event-camera-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">NAS CAMERA_ID</span>
+            <span class="health-value" id="yolo-web-camera">—</span>
+            <span class="health-sub" id="yolo-web-camera-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">转述模型</span>
+            <span class="health-value" id="yolo-caption">—</span>
+            <span class="health-sub" id="yolo-caption-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">NAS 事件上报</span>
+            <span class="health-value" id="yolo-posting">—</span>
+            <span class="health-sub" id="yolo-posting-sub" hidden></span>
+          </div>
+          <div class="health-item">
+            <span class="health-label">自动重标定</span>
+            <span class="health-value" id="yolo-auto-state">—</span>
+            <span class="health-sub" id="yolo-auto-state-sub" hidden></span>
+          </div>
+        </div>
+        <p id="yolo-camera-warning" class="yolo-camera-warning" role="alert" hidden></p>
+        <p id="yolo-error" class="form-error" role="alert" hidden></p>
+        <label class="check yolo-auto-row">
+          <input id="yolo-auto-toggle" type="checkbox">
+          <span>自动重标定（相机位移时仅生成待确认提案，不会自动覆盖当前标定）</span>
+        </label>
+      </div>
+
+      <div class="yolo-grid">
+        <div class="card yolo-preview-card">
+          <div class="card-head">
+            <div>
+              <h2>camera2 预览</h2>
+              <p class="section-note muted">YOLO 人体框与当前 ROI 由服务端叠加；隔行采样，不新建 RTSP 连接。</p>
+            </div>
+            <label class="check yolo-pending-toggle">
+              <input id="yolo-preview-pending" type="checkbox">
+              <span>查看 pending 提案</span>
+            </label>
+          </div>
+          <div class="yolo-preview-wrap">
+            <img id="yolo-preview" alt="camera2 实时预览（含 YOLO 检测框）">
+            <canvas id="yolo-roi-canvas" aria-label="ROI 绘制层"></canvas>
+            <div id="yolo-preview-empty" class="yolo-preview-empty">尚未载入预览</div>
+          </div>
+          <div class="yolo-legend">
+            <span><i class="yolo-swatch current"></i>当前 ROI（服务端叠加）</span>
+            <span><i class="yolo-swatch pending"></i>pending 提案</span>
+            <span><i class="yolo-swatch draft"></i>手动草稿</span>
+          </div>
+          <p id="yolo-preview-note" class="hint"></p>
+        </div>
+
+        <div class="card yolo-calibration-card">
+          <div class="card-head">
+            <h2>标定</h2>
+            <span class="muted" id="yolo-current-version"></span>
+          </div>
+          <div id="yolo-current-summary" class="yolo-roi-summary"></div>
+          <div id="yolo-pending-box" class="yolo-pending-box" hidden>
+            <h3>待确认提案</h3>
+            <div id="yolo-pending-summary" class="yolo-roi-summary"></div>
+            <p id="yolo-pending-meta" class="section-note muted"></p>
+            <div class="actions">
+              <button id="yolo-confirm" class="primary" type="button">确认应用</button>
+              <button id="yolo-reject" type="button">拒绝</button>
+            </div>
+          </div>
+          <div class="yolo-manual">
+            <h3>手动标定</h3>
+            <p class="section-note muted">先点击“抓取当前帧”冻结一张 lease 帧（预览轮询暂停），再在冻结画面上拖动绘制所选区域。手动标定只能绑定这次冻结的帧；过期/断流后必须重新抓取，不会使用更新的帧。床区与主人物必填，其他人可选；保存即人工确认并直接应用。</p>
+            <label class="yolo-draw-target">要绘制的区域
+              <select id="yolo-draw-target">
+                <option value="bed_roi">床区 (bed)</option>
+                <option value="person_roi">主人物 (person)</option>
+                <option value="other_person_roi">其他人 (other_person，可选)</option>
+              </select>
+            </label>
+            <div class="actions">
+              <button id="yolo-start-manual" class="primary" type="button">抓取当前帧 / 重新抓取</button>
+              <button id="yolo-cancel-lease" type="button">取消冻结</button>
+              <button id="yolo-load-current" type="button">载入当前标定</button>
+              <button id="yolo-clear-roi" type="button">清除所选区域</button>
+              <button id="yolo-save-manual" class="primary" type="button">保存并应用</button>
+            </div>
+            <p id="yolo-lease-status" class="section-note muted">尚未抓取标定帧。点击“抓取当前帧”后在冻结画面上画框并保存。</p>
+            <div id="yolo-draft-summary" class="yolo-roi-summary"></div>
+            <p id="yolo-manual-error" class="form-error" role="alert" hidden></p>
+            <div class="actions">
+              <button id="yolo-propose-api" type="button">API 生成建议</button>
+            </div>
+            <p class="hint">API 建议和相机位移触发的自动建议都只生成 pending 提案；需在页面上“确认应用”后才替换当前标定。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section id="tab-users" class="tab-panel" hidden>
       <div class="card">
         <div class="card-head">
@@ -305,6 +448,13 @@
               <option value="event.list">查看事件列表 (event.list)</option>
               <option value="event.view">查看事件详情 (event.view)</option>
               <option value="event.clip">播放事件片段 (event.clip)</option>
+              <option value="event.caption">编辑事件描述 (event.caption)</option>
+              <option value="event.recaption">重新转述事件片段 (event.recaption)</option>
+              <option value="yolo.calibration.api">YOLO API 建议 (yolo.calibration.api)</option>
+              <option value="yolo.calibration.manual">YOLO 手动保存并应用 (yolo.calibration.manual)</option>
+              <option value="yolo.calibration.confirm">YOLO 确认提案 (yolo.calibration.confirm)</option>
+              <option value="yolo.calibration.reject">YOLO 拒绝提案 (yolo.calibration.reject)</option>
+              <option value="yolo.auto_recalibrate">YOLO 自动重标开关 (yolo.auto_recalibrate)</option>
               <option value="segment.list">查看分片列表 (segment.list)</option>
               <option value="rescan">触发重扫 (rescan)</option>
               <option value="event.ingest">提交事件 (event.ingest)</option>
@@ -361,6 +511,44 @@
     <p id="event-modal-caption" class="modal-caption"></p>
   </dialog>
 
+  <dialog id="caption-dialog" class="modal caption-modal">
+    <div class="modal-head">
+      <div>
+        <h2 id="caption-modal-title">编辑事件描述</h2>
+        <p id="caption-modal-time" class="muted"></p>
+      </div>
+      <button id="caption-modal-close" class="icon-button" type="button" aria-label="关闭">×</button>
+    </div>
+    <form id="caption-form" class="modal-form" novalidate>
+      <label>事件描述
+        <textarea id="caption-input" rows="4" maxlength="4000" placeholder="可以留空以清除描述"></textarea>
+      </label>
+      <p id="caption-error" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="caption-cancel" type="button">取消</button>
+        <button id="caption-save" class="primary" type="submit">保存描述</button>
+      </div>
+    </form>
+    <div class="recaption-section">
+      <h3>重新转述事件片段</h3>
+      <p id="recaption-hint" class="section-note muted"></p>
+      <div class="range-grid recaption-grid">
+        <label>片段内开始（秒，可选）
+          <input id="recaption-start" type="number" min="0" step="0.1" inputmode="decimal" placeholder="留空 = 整个片段">
+        </label>
+        <label>片段内结束（秒，可选）
+          <input id="recaption-end" type="number" min="0" step="0.1" inputmode="decimal" placeholder="留空 = 整个片段">
+        </label>
+      </div>
+      <p class="hint">默认使用整个事件 clip。可只填开始或结束秒数；都留空表示整个片段。重新转述只更新事件描述，不修改事件时间或缩略图。</p>
+      <div class="modal-actions">
+        <button id="recaption-btn" type="button">重新转述</button>
+      </div>
+      <p id="recaption-error" class="form-error" role="alert" hidden></p>
+      <p id="recaption-note" class="section-note muted" hidden></p>
+    </div>
+  </dialog>
+
   <dialog id="reset-password-dialog" class="modal modal-small">
     <div class="modal-head">
       <div>
@@ -385,6 +573,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status"></div>
-  <script src="/static/app.js?v=20261223a"></script>
+  <script src="/static/app.js?v=20261224c"></script>
 </body>
 </html>

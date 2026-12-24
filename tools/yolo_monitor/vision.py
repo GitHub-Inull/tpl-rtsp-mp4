@@ -1,0 +1,258 @@
+"""Vision API wiring, JSON proposal parsing and caption prompts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from tools.camera_watch.api_client import (
+    ApiConfigError,
+    VisionApiClient,
+    VisionApiConfig,
+)
+from tools.camera_watch.calibrate import (
+    GridSpec,
+    encode_jpeg,
+    extract_json_object,
+    render_grid,
+)
+
+from .config import ConfigError, ServiceSettings, vision_configured
+from .rois import RoiValidationError, YoloRoiLimits, validate_calibration_rois
+
+CAPTION_PROMPT_VERSION = "yolo-caption-v1"
+PROPOSAL_PROMPT_VERSION = "yolo-proposal-v1"
+ALLOWED_PROPOSAL_FIELDS = frozenset(
+    {
+        "bed_roi",
+        "person_roi",
+        "other_person_roi",
+        "bed",
+        "person",
+        "other_person",
+        "confidence",
+        "notes",
+    }
+)
+EVENT_CAPTION_PROMPT = (
+    "You are describing a frame from a fixed-camera bed monitoring system. "
+    "In one concise sentence, describe what the person is doing and whether "
+    "any other people are visible. Do not identify anyone and do not guess "
+    "facts that are not visible. Reply with plain text only."
+)
+CLIP_CAPTION_PROMPT = (
+    "You are describing one sampled frame from a short fixed-camera monitoring "
+    "clip. In one concise sentence, describe the visible activity and people. "
+    "Do not identify anyone and do not guess facts that are not visible. "
+    "Reply with plain text only."
+)
+
+
+class ProposalParseError(ValueError):
+    """The vision API response was not a valid bed/person/other proposal."""
+
+
+@dataclass(frozen=True)
+class Proposal:
+    bed_roi: list[float]
+    person_roi: list[float]
+    other_person_roi: list[float] | None
+    confidence: float
+    notes: str = ""
+
+
+def build_vision_client(
+    settings: ServiceSettings,
+    environ: Mapping[str, str] | None = None,
+) -> VisionApiClient | None:
+    """Build a VisionApiClient when its API key env var is present.
+
+    The API key is read by ``VisionApiClient`` from the environment at call
+    time; it is never stored in the configuration object.
+    """
+
+    if not vision_configured(settings, environ):
+        return None
+    vision = settings.vision
+    config = VisionApiConfig(
+        url=vision.url,
+        model=vision.model,
+        api_key_env=vision.api_key_env,
+        timeout=vision.timeout,
+        max_retries=vision.max_retries,
+        max_response_bytes=vision.max_response_bytes,
+        max_output_tokens=vision.max_output_tokens,
+        max_image_bytes=vision.max_image_bytes,
+        max_in_flight_requests=vision.max_in_flight_requests,
+        allow_http=vision.allow_http,
+        reasoning_effort=vision.reasoning_effort,
+    )
+    try:
+        return VisionApiClient(config)
+    except ApiConfigError as exc:
+        raise ConfigError("vision API configuration is invalid") from exc
+
+
+def build_proposal_prompt(grid: "int | str | GridSpec" = 4) -> str:
+    spec = GridSpec.from_value(grid)
+    first = spec.label(0, 0)
+    last = spec.label(spec.rows - 1, spec.cols - 1)
+    rows = chr(ord("A") + spec.rows - 1)
+    return (
+        "You identify regions in a fixed camera image for a bed-occupancy "
+        "monitoring system. The image has a green grid overlay. Rows are "
+        f"labelled A-{rows} from top to bottom and columns 1-{spec.cols} from "
+        f"left to right, so cells run from {first} to {last}.\n\n"
+        "Return ONLY one JSON object (no markdown, no prose) with exactly these "
+        "fields:\n"
+        '{"bed_roi": <region>, "person_roi": <region>, '
+        '"other_person_roi": <region or null>, "confidence": <0..1>, '
+        '"notes": "<optional short note>"}\n\n'
+        "A <region> is either a non-empty list of grid cell labels such as "
+        '["C2", "C3"] or a normalised bounding box [x0, y0, x1, y1] with '
+        "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1. bed_roi is the bed area and "
+        "person_roi is the area where the main person lies on the bed; both are "
+        "required. other_person_roi is the area where other people usually "
+        "appear and may be null if there is no such area. There is no door "
+        "region. Choose the smallest set of cells or box that covers each "
+        "region and use confidence to express how certain you are. Do not "
+        "include any other text."
+    )
+
+
+def encode_grid_frame(frame: Any, grid: "int | str | GridSpec" = 4) -> bytes:
+    """Return a JPEG of the frame with the grid overlay for the vision API."""
+
+    spec = GridSpec.from_value(grid)
+    annotated = render_grid(frame, spec)
+    return encode_jpeg(annotated, quality=90)
+
+
+def _is_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
+def _region_from_model(
+    value: Any,
+    *,
+    kind: str,
+    spec: GridSpec,
+    required: bool,
+) -> list[float] | None:
+    if value is None:
+        if required:
+            raise ProposalParseError(f"{kind} is required")
+        return None
+    if not isinstance(value, list):
+        raise ProposalParseError(f"{kind} must be a list of cells or a box")
+    if not value:
+        if required:
+            raise ProposalParseError(f"{kind} must not be empty")
+        return None
+    if all(isinstance(item, str) for item in value):
+        try:
+            roi = spec.cells_to_roi(value)
+        except Exception as exc:
+            raise ProposalParseError(f"{kind} has invalid grid cells") from None
+    elif len(value) == 4 and all(_is_number(item) for item in value):
+        roi = [float(item) for item in value]
+    else:
+        raise ProposalParseError(f"{kind} must be cell labels or four numbers")
+    if any(item != item or item in (float("inf"), float("-inf")) for item in roi):
+        raise ProposalParseError(f"{kind} contains non-finite coordinates")
+    return roi
+
+
+def _pick_field(payload: Mapping[str, Any], canonical: str, alias: str) -> Any:
+    has_canonical = canonical in payload
+    has_alias = alias in payload
+    if has_canonical and has_alias:
+        raise ProposalParseError(f"duplicate fields for {canonical}")
+    if has_canonical:
+        return payload[canonical]
+    if has_alias:
+        return payload[alias]
+    return None
+
+
+def parse_proposal_response(
+    text: Any,
+    grid: "int | str | GridSpec" = 4,
+    *,
+    limits: YoloRoiLimits | None = None,
+) -> Proposal:
+    """Parse and validate the model's JSON bed/person/other proposal."""
+
+    spec = GridSpec.from_value(grid)
+    limits = limits or YoloRoiLimits()
+    try:
+        payload = extract_json_object(text)
+    except Exception:
+        raise ProposalParseError("vision API response did not contain valid JSON") from None
+    if not isinstance(payload, dict):
+        raise ProposalParseError("vision API response must be a JSON object")
+    unknown = set(payload) - ALLOWED_PROPOSAL_FIELDS
+    if unknown:
+        raise ProposalParseError("vision API response contains unknown fields")
+    bed = _region_from_model(
+        _pick_field(payload, "bed_roi", "bed"),
+        kind="bed_roi",
+        spec=spec,
+        required=True,
+    )
+    person = _region_from_model(
+        _pick_field(payload, "person_roi", "person"),
+        kind="person_roi",
+        spec=spec,
+        required=True,
+    )
+    other = _region_from_model(
+        _pick_field(payload, "other_person_roi", "other_person"),
+        kind="other_person_roi",
+        spec=spec,
+        required=False,
+    )
+    assert bed is not None and person is not None
+    try:
+        rois = validate_calibration_rois(bed, person, other, limits)
+    except RoiValidationError as exc:
+        raise ProposalParseError(str(exc)) from None
+    confidence = payload.get("confidence", 0.5)
+    if not _is_number(confidence) or not (0.0 <= float(confidence) <= 1.0):
+        raise ProposalParseError("confidence must be a number within [0, 1]")
+    notes = payload.get("notes", "")
+    if notes is None:
+        notes = ""
+    if not isinstance(notes, str):
+        raise ProposalParseError("notes must be a string")
+    return Proposal(
+        bed_roi=rois.bed_roi,
+        person_roi=rois.person_roi,
+        other_person_roi=rois.other_person_roi,
+        confidence=float(confidence),
+        notes=notes[:500],
+    )
+
+
+def event_caption_prompt(event_types: list[str]) -> str:
+    safe_types = [item for item in event_types if item in {"bed_motion", "other_person"}]
+    types_text = ", ".join(safe_types) if safe_types else "activity"
+    return (
+        EVENT_CAPTION_PROMPT
+        + f" The event types detected by the local monitor are: {types_text}."
+    )
+
+
+__all__ = [
+    "CAPTION_PROMPT_VERSION",
+    "CLIP_CAPTION_PROMPT",
+    "EVENT_CAPTION_PROMPT",
+    "PROPOSAL_PROMPT_VERSION",
+    "Proposal",
+    "ProposalParseError",
+    "build_proposal_prompt",
+    "build_vision_client",
+    "encode_grid_frame",
+    "event_caption_prompt",
+    "parse_proposal_response",
+]

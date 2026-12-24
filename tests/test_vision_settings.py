@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import traceback
 import types
+import urllib.request
 from pathlib import Path
 
 import cv2
@@ -12,13 +15,18 @@ import numpy as np
 import pytest
 import yaml
 
+from tools.camera_watch import api_client as api_client_module
 from tools.camera_watch import calibrate as calibrate_module
 from tools.camera_watch import camera_watch as camera_watch_module
 from tools.camera_watch import settings as settings_module
 from tools.camera_watch.api_client import (
     DEFAULT_API_URL,
     DEFAULT_MODEL,
+    ApiConfigError,
+    ApiTransportError,
+    VisionApiClient,
     VisionApiConfig,
+    build_vision_request_body,
 )
 from tools.camera_watch.calibrate import CalibrationRunResult, GridSpec
 from tools.camera_watch.models import MotionThresholds
@@ -55,17 +63,16 @@ def write_image(path, seed=1, shape=(48, 64)):
 
 # ------------------------------------------------------------------- example/default
 def test_example_config_loads_and_covers_all_sections():
-    settings = load_settings(EXAMPLE, environ={})
+    env = {"CAMERA_WATCH_SOURCE": "rtsp://example.invalid/live"}
+    settings = load_settings(EXAMPLE, environ=env)
     base = EXAMPLE.parent.resolve()
-    assert settings.camera_id == "camera-1"
+    assert settings.camera_id == "camera2"
     assert Path(settings.store) == (base / "data" / "camera.json").resolve()
     assert Path(settings.reference_dir) == (base / "data" / "refs").resolve()
-    assert Path(settings.references[0]) == (
-        base / "data" / "refs" / "ref_day.jpg"
-    ).resolve()
+    assert settings.references == []
     assert Path(settings.images[0]) == (base / "images" / "ref_day.jpg").resolve()
     assert settings.lighting == ["day", "night"]
-    assert Path(settings.source) == (base / "videos" / "camera.mp4").resolve()
+    assert settings.source == env["CAMERA_WATCH_SOURCE"]
     assert settings.interval == 1.0
     assert settings.once is False
     assert settings.dry_run is False
@@ -77,10 +84,13 @@ def test_example_config_loads_and_covers_all_sections():
     assert settings.watch.dry_run is settings.dry_run
     assert settings.watch.thresholds.max_features == 1000
     assert settings.calibration.limits.max_bed_door_iou == 0.2
-    assert settings.api.url == "https://example.com/v1/chat/completions"
-    assert settings.api.model == "your-vision-model"
+    assert settings.api.url == "https://api.xiaomimimo.com/v1/chat/completions"
+    assert settings.api.model == "mimo-v2.6-flash"
     assert settings.api.api_key_env == "CAMERA_WATCH_API_KEY"
     assert settings.api.max_in_flight_requests == 1
+    assert settings.api.timeout == 90.0
+    assert settings.api.max_output_tokens == 1600
+    assert settings.api.reasoning_effort == "none"
     # No real key or credential is stored in the example.
     text = EXAMPLE.read_text(encoding="utf-8")
     assert "sk-" not in text
@@ -1185,6 +1195,225 @@ def test_final_merged_invalid_semantics_are_rejected_for_both_clis(
         captured = capsys.readouterr()
         assert exit_code == 1
         assert json.loads(captured.out.strip())["reason"] == "config_error"
+
+
+def test_reasoning_effort_is_optional_and_validated():
+    body = build_vision_request_body(
+        model="vision-test",
+        prompt="prompt",
+        image_jpeg_bytes=b"\xff\xd8img",
+        max_tokens=64,
+    )
+    assert "reasoning_effort" not in body
+    for value in ("none", "low", "medium", "high"):
+        body = build_vision_request_body(
+            model="vision-test",
+            prompt="prompt",
+            image_jpeg_bytes=b"\xff\xd8img",
+            max_tokens=64,
+            reasoning_effort=value,
+        )
+        assert body["reasoning_effort"] == value
+    for bad in ("bad-SECRET", "", 1):
+        with pytest.raises(ApiConfigError) as error:
+            build_vision_request_body(
+                model="vision-test",
+                prompt="prompt",
+                image_jpeg_bytes=b"\xff\xd8img",
+                max_tokens=64,
+                reasoning_effort=bad,
+            )
+        assert "bad-SECRET" not in str(error.value)
+        with pytest.raises(ApiConfigError) as error:
+            VisionApiClient(VisionApiConfig(reasoning_effort=bad))
+        assert "bad-SECRET" not in str(error.value)
+
+
+def test_chat_request_body_includes_configured_reasoning_effort(monkeypatch):
+    monkeypatch.setenv("TEST_CAMERA_WATCH_KEY", "secret")
+    sent = []
+
+    def transport(request, timeout, max_bytes):
+        sent.append(json.loads(request.data.decode("utf-8")))
+        return (
+            200,
+            {},
+            json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8"),
+        )
+
+    client = VisionApiClient(
+        VisionApiConfig(
+            api_key_env="TEST_CAMERA_WATCH_KEY",
+            reasoning_effort="none",
+            max_retries=0,
+            max_response_bytes=4096,
+        ),
+        transport=transport,
+    )
+    assert client.chat("prompt", b"\xff\xd8img") == "ok"
+    assert sent[0]["reasoning_effort"] == "none"
+
+
+def test_reasoning_effort_yaml_and_cli_override(tmp_path, monkeypatch, capsys):
+    config_path, _reference = shared_config(tmp_path, dry_run=True, once=True)
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    data["api"]["reasoning_effort"] = "none"
+    config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    settings = load_settings(config_path, environ={})
+    assert settings.api.reasoning_effort == "none"
+
+    bad_path = write_config(
+        tmp_path / "bad-reasoning.yaml",
+        {"api": {"reasoning_effort": "BAD-REASONING-SECRET"}},
+    )
+    with pytest.raises(SettingsError) as error:
+        load_settings(bad_path, environ={})
+    assert "BAD-REASONING-SECRET" not in str(error.value)
+
+    captured: dict[str, object] = {}
+
+    class FakeClient(RecordingClient):
+        pass
+
+    def fake_calibrate(frames, client, **kwargs):
+        captured["client_config"] = client.config
+        return CalibrationRunResult(status="pending", reason="fake")
+
+    monkeypatch.setattr(calibrate_module, "VisionApiClient", FakeClient)
+    monkeypatch.setattr(calibrate_module, "calibrate_and_save", fake_calibrate)
+    exit_code = calibrate_module.main(
+        ["--config", str(config_path), "--reasoning-effort", "high"]
+    )
+    capsys.readouterr()
+    assert exit_code == 2
+    assert captured["client_config"].reasoning_effort == "high"
+
+    exit_code = calibrate_module.main(
+        ["--config", str(config_path), "--reasoning-effort", "BAD-CLI-SECRET"]
+    )
+    captured_out = capsys.readouterr()
+    assert exit_code == 1
+    assert "BAD-CLI-SECRET" not in captured_out.out
+    assert json.loads(captured_out.out.strip())["reason"] == "config_error"
+
+
+def test_watch_cli_reasoning_effort_override_is_forwarded(
+    tmp_path, monkeypatch, capsys
+):
+    config_path, _reference = shared_config(tmp_path, dry_run=False, once=True)
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    data["api"]["reasoning_effort"] = "low"
+    config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    class FakeClient(RecordingClient):
+        def __init__(self, config):
+            captured["config"] = config
+
+        def chat(self, prompt, image):
+            raise AssertionError("one frame must not call the API")
+
+    monkeypatch.setattr(camera_watch_module, "VisionApiClient", FakeClient)
+    monkeypatch.setattr(
+        camera_watch_module,
+        "open_capture",
+        lambda source: FakeCapture([np.zeros((32, 32, 3), np.uint8)]),
+    )
+    exit_code = camera_watch_module.main(
+        [
+            "--config", str(config_path),
+            "--auto-calibrate", "--once",
+            "--reasoning-effort", "high",
+        ]
+    )
+    capsys.readouterr()
+    assert exit_code == 0
+    assert captured["config"].reasoning_effort == "high"
+
+
+class _ReadFakeResponse:
+    def __init__(self, body=b"", *, error=None, status=200):
+        self._stream = io.BytesIO(body)
+        self._error = error
+        self.status = status
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def read(self, size=-1):
+        if self._error is not None:
+            raise self._error
+        return self._stream.read(size)
+
+    def close(self):
+        return None
+
+
+class _ReadFakeOpener:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def open(self, request, timeout=None):
+        self.calls.append((request, timeout))
+        return self.responses.pop(0)
+
+
+@pytest.mark.parametrize(
+    "read_error",
+    [
+        AttributeError("'NoneType' object has no attribute 'read'"),
+        http.client.IncompleteRead(b"partial"),
+        OSError("connection reset"),
+    ],
+)
+def test_default_transport_maps_read_exceptions_and_retries(
+    monkeypatch, read_error
+):
+    monkeypatch.setenv("TEST_CAMERA_WATCH_KEY", "secret")
+    envelope = json.dumps(
+        {"choices": [{"message": {"content": "ok"}}]}
+    ).encode("utf-8")
+    opener = _ReadFakeOpener(
+        [_ReadFakeResponse(error=read_error), _ReadFakeResponse(body=envelope)]
+    )
+    monkeypatch.setattr(api_client_module, "_HTTP_OPENER", opener)
+    sleeps = []
+    client = VisionApiClient(
+        VisionApiConfig(
+            api_key_env="TEST_CAMERA_WATCH_KEY",
+            timeout=5.0,
+            max_retries=1,
+            max_response_bytes=4096,
+        ),
+        sleep=sleeps.append,
+    )
+    assert client.chat("prompt", b"\xff\xd8img") == "ok"
+    assert len(opener.calls) == 2
+    assert len(sleeps) == 1
+
+
+def test_default_transport_read_attribute_error_is_sanitised(monkeypatch):
+    opener = _ReadFakeOpener(
+        [
+            _ReadFakeResponse(
+                error=AttributeError("'NoneType' object has no attribute 'read'")
+            )
+        ]
+    )
+    monkeypatch.setattr(api_client_module, "_HTTP_OPENER", opener)
+    request = urllib.request.Request(
+        "https://example.test/v1/chat/completions",
+        data=b"{}",
+        method="POST",
+    )
+    with pytest.raises(ApiTransportError) as error:
+        api_client_module._urlopen_transport(request, 1.0, 4096)
+    assert "NoneType" not in str(error.value)
 
 
 def test_grid_spec_remains_accepted_by_calibration_config():

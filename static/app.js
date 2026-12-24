@@ -11,8 +11,16 @@ const EVENTS_REFRESH_MS = 15000;
 const SEGMENTS_REFRESH_MS = 15000;
 const EXPORTS_POLL_MS = 1500;
 const HEALTH_POLL_MS = 5000;
+const YOLO_STATUS_POLL_MS = 10000;
+const YOLO_PREVIEW_POLL_MS = 5000;
+const YOLO_FRAME_LEASE_SECONDS = 30;
 const LIVE_RETRY_MAX_MS = 30000;
 const USERNAME_PATTERN = /^[A-Za-z0-9_.-]{3,32}$/;
+const CAPTION_MAX_CHARS = 4000;
+const EVENT_TYPE_LABELS = {
+  bed_motion: '床上活动',
+  other_person: '其他人进入',
+};
 
 const state = {
   info: null,
@@ -60,6 +68,32 @@ const state = {
   auditTotal: null,
   auditRequestId: 0,
   resetTarget: null,
+  yoloStatusTimer: null,
+  yoloPreviewTimer: null,
+  yoloStatusRequestId: 0,
+  yoloPreviewRequestId: 0,
+  yoloConfigured: null,
+  yoloReachable: false,
+  yoloBusy: false,
+  yoloStatus: null,
+  yoloDraft: null,
+  yoloDraftDirty: false,
+  yoloPreviewVariant: 'current',
+  yoloPreviewUrl: null,
+  yoloPreviewLoading: false,
+  yoloPreviewAvailable: false,
+  yoloPreviewFrameId: null,
+  yoloPreviewNextFrameId: null,
+  yoloPreviewNextStale: false,
+  yoloPendingId: null,
+  yoloLoadedPendingId: null,
+  yoloPendingPreviewLoading: null,
+  yoloManualLease: null,
+  yoloManualLeaseTimer: null,
+  yoloDraw: null,
+  captionEvent: null,
+  captionBusy: false,
+  recaptionBusy: false,
 };
 
 // ---- formatting helpers -------------------------------------------------
@@ -1730,6 +1764,18 @@ function buildEventCard(event) {
     meta.appendChild(people);
   }
 
+  if (Array.isArray(event.event_types)) {
+    for (const type of event.event_types) {
+      const label = EVENT_TYPE_LABELS[type];
+      if (label) meta.appendChild(pill(label));
+    }
+  }
+  if (event.caption_source === 'manual') {
+    meta.appendChild(pill('人工描述'));
+  } else if (event.caption_source === 'recaption') {
+    meta.appendChild(pill('重新转述'));
+  }
+
   if (event.clip_status === 'pending') {
     meta.appendChild(pill('片段生成中', 'warn'));
   } else if (event.clip_status === 'failed') {
@@ -1773,6 +1819,13 @@ function buildEventCard(event) {
     play.addEventListener('click', () => openEventDialog(event));
     actions.appendChild(play);
   }
+
+  const edit = document.createElement('button');
+  edit.type = 'button';
+  edit.textContent = '编辑描述';
+  edit.title = '编辑当前描述；片段就绪后可重新转述';
+  edit.addEventListener('click', () => openCaptionDialog(event));
+  actions.appendChild(edit);
 
   const jump = document.createElement('button');
   jump.type = 'button';
@@ -1820,6 +1873,1433 @@ function openEventDialog(event) {
   video.load();
   dialog.showModal();
   video.play().catch(() => {});
+}
+
+// ---- YOLO monitor -------------------------------------------------------
+
+function yoloSetError(message) {
+  const el = $('yolo-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function yoloSetManualError(message) {
+  const el = $('yolo-manual-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function yoloRoiCopy(value) {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const numbers = value.map(Number);
+  if (!numbers.every((item) => Number.isFinite(item))) return null;
+  return numbers;
+}
+
+function yoloRoiText(value) {
+  const roi = yoloRoiCopy(value);
+  if (!roi) return '';
+  return `[${roi.map((item) => item.toFixed(3)).join(', ')}]`;
+}
+
+function yoloCalibration(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value;
+}
+
+function yoloCurrent() {
+  return yoloCalibration(state.yoloStatus && state.yoloStatus.current_calibration);
+}
+
+function yoloPending() {
+  return yoloCalibration(state.yoloStatus && state.yoloStatus.pending_proposal);
+}
+
+function yoloProposalId(proposal) {
+  const value = proposal && proposal.proposal_id;
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+function yoloDraftFrom(calibration) {
+  const source = calibration || {};
+  return {
+    bed_roi: yoloRoiCopy(source.bed_roi),
+    person_roi: yoloRoiCopy(source.person_roi),
+    other_person_roi: yoloRoiCopy(source.other_person_roi),
+  };
+}
+
+function yoloSyncDraft(force = false) {
+  if (force || !state.yoloDraftDirty || state.yoloDraft === null) {
+    state.yoloDraft = yoloDraftFrom(yoloCurrent());
+    state.yoloDraftDirty = false;
+  }
+}
+
+function yoloCalibrationMeta(calibration) {
+  if (!calibration) return [];
+  const parts = [];
+  const version = numberOrNull(calibration.version);
+  if (version !== null) parts.push(`v${Math.trunc(version)}`);
+  if (calibration.source) parts.push(`来源 ${calibration.source}`);
+  const confidence = numberOrNull(calibration.confidence);
+  if (confidence !== null) parts.push(`置信度 ${confidence.toFixed(2)}`);
+  if (calibration.confirmed_by) parts.push(`确认人 ${calibration.confirmed_by}`);
+  if (calibration.last_operator) parts.push(`操作者 ${calibration.last_operator}`);
+  return parts.length ? [parts.join(' · ')] : [];
+}
+
+function yoloFillRoiSummary(target, calibration, emptyText, metaLines) {
+  if (!target) return;
+  target.replaceChildren();
+  if (!calibration) {
+    const empty = document.createElement('p');
+    empty.className = 'section-note muted';
+    empty.textContent = emptyText;
+    target.appendChild(empty);
+    return;
+  }
+  const rows = [
+    ['bed_roi', '床区'],
+    ['person_roi', '主人物'],
+    ['other_person_roi', '其他人'],
+  ];
+  for (const [key, label] of rows) {
+    const row = document.createElement('div');
+    row.className = 'yolo-roi-row';
+    const tag = document.createElement('span');
+    tag.className = 'yolo-roi-tag';
+    tag.textContent = label;
+    const value = document.createElement('span');
+    value.textContent = yoloRoiText(calibration[key]) || '未设置';
+    row.appendChild(tag);
+    row.appendChild(value);
+    target.appendChild(row);
+  }
+  for (const line of metaLines || []) {
+    const note = document.createElement('p');
+    note.className = 'section-note muted';
+    note.textContent = line;
+    target.appendChild(note);
+  }
+}
+
+function yoloSetTile(id, value, tone = '', sub = '') {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = value;
+  el.classList.remove('ok', 'warn', 'error');
+  if (tone) el.classList.add(tone);
+  const subEl = $(`${id}-sub`);
+  if (subEl) {
+    subEl.textContent = sub || '';
+    subEl.hidden = !sub;
+  }
+}
+
+function yoloTimeMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value > 1e11 ? value : value * 1000;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = new Date(value);
+    if (!Number.isNaN(parsed.getTime())) return parsed.getTime();
+  }
+  return null;
+}
+
+function yoloSetState(kind, text) {
+  const dot = $('yolo-state-dot');
+  dot.classList.remove('ok', 'warn', 'error');
+  if (kind) dot.classList.add(kind);
+  $('yolo-state-text').textContent = text;
+}
+
+function yoloSetCameraWarning(message) {
+  const el = $('yolo-camera-warning');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function yoloRenderDraft() {
+  yoloFillRoiSummary(
+    $('yolo-draft-summary'),
+    state.yoloDraft,
+    '尚未绘制手动草稿；可直接在预览上拖动。',
+    []
+  );
+}
+
+function yoloFrameIdValid(value) {
+  return (
+    typeof value === 'string' &&
+    /^lease:[0-9a-f]{24}:(?:[1-9][0-9]{0,8}|frame:[1-9][0-9]{0,11})$/.test(value.trim())
+  );
+}
+
+function yoloLeaseFrameIdOnly(value) {
+  return (
+    typeof value === 'string' &&
+    /^lease:[0-9a-f]{24}:[1-9][0-9]{0,8}$/.test(value.trim())
+  );
+}
+
+function yoloManualLeaseReady() {
+  return (
+    state.yoloManualLease !== null &&
+    state.yoloManualLease.state === 'active' &&
+    yoloLeaseFrameIdOnly(state.yoloManualLease.frameId)
+  );
+}
+
+function yoloUpdateControls() {
+  const configured = state.yoloConfigured === true && state.yoloReachable === true;
+  const enabled = configured && !state.yoloBusy;
+  const pending = yoloPending();
+  const hasPending = !!pending;
+  const proposalId = yoloProposalId(pending);
+  const leaseLive = yoloManualLeaseReady();
+  const manualReady = enabled && leaseLive;
+  for (const id of ['yolo-save-manual']) {
+    const el = $(id);
+    if (el) el.disabled = !manualReady;
+  }
+  for (const id of ['yolo-load-current', 'yolo-clear-roi', 'yolo-draw-target']) {
+    const el = $(id);
+    if (el) el.disabled = !enabled || !leaseLive;
+  }
+  const propose = $('yolo-propose-api');
+  if (propose) propose.disabled = !enabled || hasPending;
+  const auto = $('yolo-auto-toggle');
+  if (auto) auto.disabled = !enabled;
+  const pendingToggle = $('yolo-preview-pending');
+  if (pendingToggle) {
+    pendingToggle.disabled = !hasPending || !proposalId || !configured || state.yoloBusy;
+  }
+  const pendingLoaded =
+    hasPending &&
+    proposalId &&
+    state.yoloPreviewVariant === 'pending' &&
+    state.yoloLoadedPendingId === proposalId &&
+    state.yoloPendingPreviewLoading === null;
+  for (const id of ['yolo-confirm', 'yolo-reject']) {
+    const el = $(id);
+    if (el) el.disabled = !enabled || !pendingLoaded;
+  }
+  const leaseToggle = $('yolo-preview-pending');
+  if (leaseToggle && leaseLive && leaseToggle.checked) {
+    // A manual drawing lease is a current preview; pending view is not the
+    // leased frame and would invalidate the frozen drawing.
+    leaseToggle.disabled = true;
+  }
+}
+
+function yoloRenderStatus(data) {
+  const previousPendingId = state.yoloPendingId;
+  const previousVariant = state.yoloPreviewVariant;
+  state.yoloStatus = data;
+  state.yoloConfigured = data.configured !== false;
+  state.yoloReachable = state.yoloConfigured;
+  const pendingToggle = $('yolo-preview-pending');
+  if (!state.yoloConfigured) {
+    yoloSetState('', 'YOLO 服务未配置');
+    for (const id of [
+      'yolo-model', 'yolo-device', 'yolo-camera', 'yolo-last-frame',
+      'yolo-stream-id', 'yolo-event-camera', 'yolo-web-camera',
+      'yolo-caption', 'yolo-posting', 'yolo-auto-state',
+    ]) {
+      yoloSetTile(id, '—');
+    }
+    yoloSetCameraWarning('');
+    yoloSetError('');
+    yoloFillRoiSummary($('yolo-current-summary'), null, 'YOLO 服务尚未配置。', []);
+    $('yolo-current-version').textContent = '';
+    $('yolo-pending-box').hidden = true;
+    const pendingSummary = $('yolo-pending-summary');
+    if (pendingSummary) pendingSummary.replaceChildren();
+    $('yolo-pending-meta').textContent = '';
+    if (pendingToggle) pendingToggle.checked = false;
+    state.yoloPendingId = null;
+    state.yoloPreviewVariant = 'current';
+    $('yolo-auto-toggle').checked = false;
+    yoloSyncDraft(false);
+    yoloRenderDraft();
+    yoloUpdateControls();
+    yoloShowPreviewMessage('YOLO 服务未配置，未请求摄像头预览。');
+    yoloRenderOverlay();
+    return;
+  }
+
+  if (data.running === false) {
+    yoloSetState('error', 'YOLO 进程未运行');
+  } else if (data.camera_connected === false) {
+    yoloSetState('warn', 'YOLO 运行中，但相机未连接');
+  } else {
+    yoloSetState('ok', 'YOLO 运行中');
+  }
+  yoloSetError(data.last_error ? `YOLO 最近错误：${data.last_error}` : '');
+
+  const model = data.model ? String(data.model) : '—';
+  yoloSetTile(
+    'yolo-model',
+    model,
+    data.device_degraded ? 'warn' : '',
+    data.pose_model ? `pose: ${data.pose_model}` : ''
+  );
+  const deviceNote = [
+    data.device_degraded ? '已降级' : '',
+    data.device_note ? String(data.device_note) : '',
+  ].filter(Boolean).join(' · ');
+  yoloSetTile(
+    'yolo-device',
+    data.device ? String(data.device) : '—',
+    data.device_degraded ? 'warn' : '',
+    deviceNote
+  );
+  yoloSetTile(
+    'yolo-camera',
+    statusCameraText(data.camera_connected),
+    data.camera_connected === true ? 'ok' : 'error',
+    data.camera_shifted ? '检测到相机位移' : ''
+  );
+  const frameMs = yoloTimeMs(data.last_frame_at);
+  const frameAge = numberOrNull(data.last_frame_age_seconds);
+  const latestFrameId = typeof data.latest_frame_id === 'string' ? data.latest_frame_id : null;
+  const frameSubParts = [];
+  if (frameMs !== null) frameSubParts.push(formatFull(frameMs));
+  if (latestFrameId) frameSubParts.push(`frame ${latestFrameId}`);
+  if (frameAge !== null) frameSubParts.push(`${frameAge.toFixed(1)} 秒前`);
+  yoloSetTile(
+    'yolo-last-frame',
+    frameMs === null ? '—' : formatRelative(frameMs),
+    '',
+    frameSubParts.join(' · ')
+  );
+  const streamId = data.stream_id ? String(data.stream_id) : '';
+  yoloSetTile('yolo-stream-id', streamId || '—');
+  const eventCameraId = data.event_camera_id ? String(data.event_camera_id) : '';
+  const webCameraId = data.web_camera_id ? String(data.web_camera_id) : '';
+  const cameraMismatch =
+    data.camera_id_mismatch === true ||
+    (eventCameraId !== '' && webCameraId !== '' && eventCameraId !== webCameraId);
+  yoloSetTile(
+    'yolo-event-camera',
+    eventCameraId || '—',
+    cameraMismatch ? 'error' : eventCameraId ? 'ok' : ''
+  );
+  yoloSetTile('yolo-web-camera', webCameraId || '—');
+  yoloSetCameraWarning(
+    cameraMismatch
+      ? `事件摄像头 ID 不一致：YOLO event_camera_id=${eventCameraId}，本 NAS CAMERA_ID=${webCameraId}。请在部署时对齐（不要重命名既有录像目录）；本页面不会静默映射或改写事件 camera_id。`
+      : ''
+  );
+  yoloSetTile(
+    'yolo-caption',
+    statusBoolText(data.caption_configured, '已配置', '未配置'),
+    data.caption_configured === true ? 'ok' : 'warn',
+    ''
+  );
+  yoloSetTile(
+    'yolo-posting',
+    statusBoolText(data.nas_event_posting, '开启', '关闭'),
+    data.nas_event_posting === true ? 'ok' : 'warn',
+    ''
+  );
+  yoloSetTile(
+    'yolo-auto-state',
+    statusBoolText(data.auto_recalibrate, '已开启', '已关闭'),
+    data.auto_recalibrate === true ? 'ok' : '',
+    ''
+  );
+
+  const current = yoloCurrent();
+  const pending = yoloPending();
+  const proposalId = yoloProposalId(pending);
+  $('yolo-current-version').textContent = current && numberOrNull(current.version) !== null
+    ? `v${Math.trunc(Number(current.version))}`
+    : '';
+  yoloFillRoiSummary(
+    $('yolo-current-summary'),
+    current,
+    '尚无当前标定。请使用 API 建议或手动标定。',
+    yoloCalibrationMeta(current)
+  );
+  const pendingBox = $('yolo-pending-box');
+  pendingBox.hidden = !pending;
+  if (pending) {
+    yoloFillRoiSummary(
+      $('yolo-pending-summary'),
+      pending,
+      '',
+      yoloCalibrationMeta(pending)
+    );
+    $('yolo-pending-meta').textContent = proposalId
+      ? `提案 ID ${proposalId} · 勾选“查看 pending 提案”加载该提案参考帧后，才可确认或拒绝。`
+      : '服务未提供 proposal_id，无法确认或预览该提案；请刷新后重新查看。';
+  } else {
+    $('yolo-pending-summary').replaceChildren();
+    $('yolo-pending-meta').textContent = '';
+    if (pendingToggle) pendingToggle.checked = false;
+    state.yoloPreviewVariant = 'current';
+  }
+  if (pending && !proposalId) {
+    if (pendingToggle) pendingToggle.checked = false;
+    state.yoloPreviewVariant = 'current';
+  }
+  if (pendingToggle && !pending) pendingToggle.checked = false;
+
+  $('yolo-auto-toggle').checked = data.auto_recalibrate === true;
+  if (data.camera_connected === false) {
+    yoloExpireLease('相机断流，已冻结的标定帧过期，请重新抓取。');
+  }
+  yoloSyncDraft(false);
+  yoloRenderDraft();
+  yoloUpdateControls();
+  yoloRenderOverlay();
+  const pendingChanged = proposalId !== previousPendingId;
+  state.yoloPendingId = proposalId;
+  if (
+    state.yoloLoadedPendingId !== null &&
+    state.yoloLoadedPendingId !== proposalId
+  ) {
+    // The loaded reference image belongs to an earlier proposal; it must not
+    // authorize confirming the new one.
+    state.yoloLoadedPendingId = null;
+    yoloUpdateControls();
+  }
+  if (
+    state.yoloManualLease !== null &&
+    state.yoloManualLease.state === 'active' &&
+    state.yoloPreviewVariant === 'current'
+  ) {
+    if (state.yoloPreviewFrameId !== state.yoloManualLease.frameId) {
+      state.yoloPreviewFrameId = state.yoloManualLease.frameId;
+    }
+  }
+  if (
+    state.yoloManualLease !== null &&
+    (state.yoloManualLease.state === 'active' ||
+      state.yoloManualLease.state === 'loading') &&
+    data.camera_connected === false
+  ) {
+    yoloExpireLease('相机断流，已冻结的标定帧已不可用；请重新抓取。');
+  }
+  if (
+    state.yoloManualLease !== null &&
+    (state.yoloManualLease.state === 'active' ||
+      state.yoloManualLease.state === 'loading')
+  ) {
+    const leaseEpoch = state.yoloManualLease.epoch;
+    const statusEpoch = data.lease_epoch != null ? String(data.lease_epoch) : null;
+    const leaseInstance = state.yoloManualLease.instanceId;
+    const statusInstance = data.service_instance_id != null
+      ? String(data.service_instance_id)
+      : null;
+    if (
+      (leaseEpoch !== null && statusEpoch !== null && leaseEpoch !== statusEpoch) ||
+      (leaseInstance !== null && statusInstance !== null && leaseInstance !== statusInstance)
+    ) {
+      // YOLO service restarted with a new random epoch: all old lease IDs are
+      // invalid even if their sequence number looks familiar.
+      yoloExpireLease('YOLO 服务实例已重启/换代，旧标定帧租约失效；请重新抓取。');
+      yoloSetManualError('YOLO 服务实例已重启/换代，请重新抓取标定帧。');
+    }
+  }
+  if (
+    state.yoloManualLease !== null &&
+    state.yoloManualLease.state === 'active' &&
+    data.stream_generation != null &&
+    state.yoloManualLease.streamGeneration != null &&
+    Number(data.stream_generation) !== Number(state.yoloManualLease.streamGeneration)
+  ) {
+    yoloExpireLease('相机断流/重连已推进采集世代，标定帧过期；请重新抓取。');
+  }
+  if (
+    state.yoloManualLease !== null &&
+    state.yoloManualLease.state === 'loading' &&
+    data.stream_generation != null &&
+    state.yoloManualLease.streamGeneration != null &&
+    Number(data.stream_generation) !== Number(state.yoloManualLease.streamGeneration)
+  ) {
+    yoloExpireLease('相机断流/重连已推进采集世代，标定帧过期；请重新抓取。');
+  }
+  // The YOLO service owns lease IDs and freshness; its capture frame-ID
+  // counter (or ordinary preview ID) advancing is expected while drawing and
+  // does not expire a valid per-process-epoch lease.  A stale/rejected lease
+  // is reported by 409/410 on save and then requires a fresh grab.
+  const forcedCurrent = pending && !proposalId && previousVariant === 'pending';
+  const removedPendingPreview = !pending && previousVariant === 'pending';
+  const changedPendingPreview =
+    pendingChanged && state.yoloPreviewVariant === 'pending';
+  if (
+    state.activeTab === 'yolo' &&
+    state.yoloConfigured &&
+    (removedPendingPreview || forcedCurrent || changedPendingPreview)
+  ) {
+    // Only the proposal's own reference frame may back a pending view; a new
+    // proposal ID (or an auto/current change that removed it) must not be
+    // silently confirmed against the old picture.
+    yoloReloadPreview(
+      removedPendingPreview || forcedCurrent
+        ? '载入当前预览…'
+        : '载入提案参考帧…'
+    );
+  }
+}
+
+function statusCameraText(value) {
+  if (value === true) return '已连接';
+  if (value === false) return '未连接';
+  return '—';
+}
+
+function statusBoolText(value, yes, no) {
+  if (value === true) return yes;
+  if (value === false) return no;
+  return '—';
+}
+
+function yoloClearLeaseTimer() {
+  if (state.yoloManualLeaseTimer !== null) {
+    clearTimeout(state.yoloManualLeaseTimer);
+    state.yoloManualLeaseTimer = null;
+  }
+}
+
+function yoloUpdateLeaseStatus(lease) {
+  const note = $('yolo-lease-status');
+  if (!note) return;
+  if (!lease) {
+    note.textContent = '尚未抓取标定帧。点击“抓取当前帧”后在冻结画面上画框并保存。';
+    return;
+  }
+  if (lease.state === 'loading') {
+    note.textContent = `正在加载标定帧 #${lease.frameId}，画面成功解码前不能画框；请稍候。`;
+  } else if (lease.state === 'active') {
+    note.textContent = `已冻结画框帧 #${lease.frameId}，预览轮询已暂停；租约有效至 ${formatClock(lease.expiresAt)}（剩余 ${Math.max(0, Math.round((lease.expiresAt - Date.now()) / 1000))} 秒），过期后需重新抓取。`;
+  } else if (lease.state === 'used') {
+    note.textContent = `标定帧 #${lease.frameId} 已用于保存并应用。`;
+  } else if (lease.state === 'failed') {
+    note.textContent = `标定帧 #${lease.frameId} 图像解码/加载失败：请点击“重新抓取”后再画框/保存。`;
+  } else {
+    note.textContent = `标定帧 #${lease.frameId} 已过期或不可用：请点击“重新抓取”后再画框/保存，不会使用更新的帧。`;
+  }
+}
+
+function yoloExpireLease(message) {
+  if (!state.yoloManualLease) return;
+  if (state.yoloManualLease.state === 'active' || state.yoloManualLease.state === 'loading') {
+    state.yoloManualLease.state = 'expired';
+  }
+  yoloClearLeaseTimer();
+  state.yoloDraw = null;
+  state.yoloPreviewAvailable = false;
+  yoloUpdateLeaseStatus(state.yoloManualLease);
+  yoloUpdateControls();
+  if (message) yoloSetManualError(message);
+}
+
+function yoloLeaseTimer(lease) {
+  yoloClearLeaseTimer();
+  const delay = Math.max(0, lease.expiresAt - Date.now());
+  state.yoloManualLeaseTimer = setTimeout(() => {
+    if (
+      state.yoloManualLease === lease &&
+      (lease.state === 'active' || lease.state === 'loading')
+    ) {
+      yoloExpireLease('标定帧租约已过期；请点击“重新抓取”后再画框，不会使用更新的帧。');
+    }
+  }, delay + 50);
+}
+
+function yoloGrantLease(frameId, responseHeaders) {
+  yoloClearLeaseTimer();
+  const ttlHeader = (responseHeaders.get('x-yolo-frame-lease-ttl') || '').trim();
+  const ttlSeconds = Number(ttlHeader);
+  let ttl = Number.isFinite(ttlSeconds) && ttlSeconds > 0
+    ? Math.min(3600, ttlSeconds)
+    : YOLO_FRAME_LEASE_SECONDS;
+  const lease = {
+    frameId: String(frameId),
+    // Do not allow drawing until the img element has actually loaded the
+    // leased JPEG.  Images can decode slowly, leaving the previous picture on
+    // screen while the DOM/state already claims the new frame.
+    state: 'loading',
+    startedAt: Date.now(),
+    expiresAt: Date.now() + ttl * 1000,
+    epoch: state.yoloStatus && state.yoloStatus.lease_epoch != null
+      ? String(state.yoloStatus.lease_epoch)
+      : null,
+    instanceId: state.yoloStatus && state.yoloStatus.service_instance_id != null
+      ? String(state.yoloStatus.service_instance_id)
+      : null,
+    streamGeneration: state.yoloStatus && state.yoloStatus.stream_generation != null
+      ? Number(state.yoloStatus.stream_generation)
+      : null,
+  };
+  state.yoloManualLease = lease;
+  state.yoloPreviewFrameId = lease.frameId;
+  state.yoloPreviewNextFrameId = null;
+  state.yoloPreviewAvailable = false;
+  state.yoloDraft = yoloDraftFrom(yoloCurrent());
+  state.yoloDraftDirty = false;
+  state.yoloPreviewVariant = 'current';
+  const pendingToggle = $('yolo-preview-pending');
+  if (pendingToggle) pendingToggle.checked = false;
+  const empty = $('yolo-preview-empty');
+  if (empty) {
+    empty.textContent = '正在加载冻结帧…';
+    empty.hidden = false;
+  }
+  yoloSetManualError('');
+  yoloUpdateLeaseStatus(lease);
+  yoloLeaseTimer(lease);
+  yoloRenderDraft();
+  yoloRenderOverlay();
+  yoloUpdateControls();
+}
+
+async function yoloStartManualLease() {
+  if (!state.yoloConfigured || !state.yoloReachable || state.yoloBusy) return;
+  state.yoloBusy = true;
+  state.yoloPreviewVariant = 'current';
+  const pendingToggle = $('yolo-preview-pending');
+  if (pendingToggle) pendingToggle.checked = false;
+  yoloUpdateControls();
+  yoloSetManualError('');
+  yoloSetError('');
+  state.yoloPreviewRequestId += 1;
+  state.yoloPreviewLoading = false;
+  try {
+    const response = await authFetch('/api/yolo/preview/lease', {
+      method: 'POST',
+      cache: 'no-store',
+    });
+    if (response.status === 401) {
+      redirectToLogin();
+      throw new Error('登录已失效，请重新登录');
+    }
+    if (response.status !== 200) {
+      const detail = await yoloReadErrorResponse(response);
+      throw new Error(detail);
+    }
+    const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (type !== 'image/jpeg') throw new Error('抓取帧返回了非 JPEG 内容');
+    if (response.headers.get('x-yolo-frame-lease') !== '1') {
+      throw new Error('YOLO 服务未创建帧租约');
+    }
+    const frameHeader = (response.headers.get('x-yolo-frame-id') || '').trim();
+    if (!yoloLeaseFrameIdOnly(frameHeader)) {
+      throw new Error('抓取帧缺少有效的 X-Yolo-Frame-Id');
+    }
+    state.yoloPreviewNextFrameId = null;
+    state.yoloPreviewNextStale = false;
+    const previewRequestId = state.yoloPreviewRequestId;
+    const blob = await response.blob();
+    if (previewRequestId !== state.yoloPreviewRequestId) return;
+    const nextUrl = URL.createObjectURL(blob);
+    const previousUrl = state.yoloPreviewUrl;
+    state.yoloPreviewUrl = nextUrl;
+    const image = $('yolo-preview');
+    image.dataset.loadToken = String(previewRequestId);
+    image.dataset.loadFrameId = frameHeader;
+    // Create a loading lease before src; only the img 'load' event (matched
+    // by request token + frame identity) may activate drawing.
+    yoloGrantLease(frameHeader, response.headers);
+    image.src = nextUrl;
+    if (previousUrl) URL.revokeObjectURL(previousUrl);
+  } catch (err) {
+    yoloExpireLease('');
+    state.yoloPreviewAvailable = false;
+    yoloRenderOverlay();
+    yoloSetManualError(`抓取标定帧失败：${err.message}`);
+    yoloUpdateLeaseStatus(state.yoloManualLease);
+    yoloShowPreviewMessage('尚未抓取可用于画框的标定帧');
+  } finally {
+    state.yoloBusy = false;
+    yoloUpdateControls();
+  }
+}
+
+function yoloShowPreviewMessage(message) {
+  state.yoloPreviewAvailable = false;
+  state.yoloPreviewFrameId = null;
+  state.yoloPreviewNextFrameId = null;
+  const el = $('yolo-preview-empty');
+  if (el) {
+    el.textContent = message;
+    el.hidden = false;
+  }
+  yoloRenderOverlay();
+  yoloUpdateControls();
+}
+
+function yoloReloadPreview(message = '正在载入预览…') {
+  if (!state.yoloConfigured || !state.yoloReachable) return;
+  // Invalidate any in-flight image and clear the displayed-frame binding
+  // until the new variant/proposal frame has fully loaded.
+  state.yoloPreviewAvailable = false;
+  state.yoloPreviewFrameId = null;
+  state.yoloPreviewNextFrameId = null;
+  state.yoloLoadedPendingId = null;
+  state.yoloPendingPreviewLoading = null;
+  state.yoloPreviewRequestId += 1;
+  state.yoloPreviewLoading = false;
+  const empty = $('yolo-preview-empty');
+  if (empty) {
+    empty.textContent = message;
+    empty.hidden = false;
+  }
+  yoloRenderOverlay();
+  yoloUpdateControls();
+  refreshYoloPreview();
+}
+
+function yoloSyncCanvas() {
+  const canvas = $('yolo-roi-canvas');
+  if (!canvas) return null;
+  const image = $('yolo-preview');
+  // Match the rendered image, not the wrapper's min-height box, so normalized
+  // ROI coordinates stay aligned even on very narrow screens.
+  const width = Math.max(1, Math.round((image && image.clientWidth) || canvas.clientWidth));
+  const height = Math.max(1, Math.round((image && image.clientHeight) || canvas.clientHeight));
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  canvas.style.left = '0px';
+  canvas.style.top = '0px';
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  return canvas;
+}
+
+function yoloDrawBox(ctx, roiValue, color, label, dashed, width, height) {
+  const roi = yoloRoiCopy(roiValue);
+  if (!roi) return;
+  const x = roi[0] * width;
+  const y = roi[1] * height;
+  const boxWidth = (roi[2] - roi[0]) * width;
+  const boxHeight = (roi[3] - roi[1]) * height;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.setLineDash(dashed ? [7, 5] : []);
+  ctx.strokeRect(x, y, boxWidth, boxHeight);
+  ctx.setLineDash([]);
+  ctx.font = '11px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+  const textWidth = ctx.measureText(label).width;
+  ctx.fillStyle = 'rgba(6, 12, 18, 0.82)';
+  ctx.fillRect(x, Math.max(0, y - 17), textWidth + 8, 16);
+  ctx.fillStyle = color;
+  ctx.fillText(label, x + 4, Math.max(12, y - 5));
+  ctx.restore();
+}
+
+function yoloRenderOverlay() {
+  const canvas = yoloSyncCanvas();
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!state.yoloPreviewAvailable) return;
+  const width = canvas.width;
+  const height = canvas.height;
+  const pending = yoloPending();
+  const current = yoloCurrent();
+  if (state.yoloPreviewVariant === 'pending') {
+    // The preview image overlays the pending ROI; show current for comparison.
+    yoloDrawBox(ctx, current && current.bed_roi, '#51d6c1', '当前·床区', true, width, height);
+    yoloDrawBox(ctx, current && current.person_roi, '#51d6c1', '当前·主人物', true, width, height);
+    if (current && current.other_person_roi) {
+      yoloDrawBox(ctx, current.other_person_roi, '#51d6c1', '当前·其他人', true, width, height);
+    }
+  } else if (pending) {
+    yoloDrawBox(ctx, pending.bed_roi, '#f0b35b', 'pending·床区', true, width, height);
+    yoloDrawBox(ctx, pending.person_roi, '#f0b35b', 'pending·主人物', true, width, height);
+    if (pending.other_person_roi) {
+      yoloDrawBox(ctx, pending.other_person_roi, '#f0b35b', 'pending·其他人', true, width, height);
+    }
+  }
+  const draft = state.yoloDraft || {};
+  yoloDrawBox(ctx, draft.bed_roi, '#9fe870', '草稿·床区', false, width, height);
+  yoloDrawBox(ctx, draft.person_roi, '#9fe870', '草稿·主人物', false, width, height);
+  yoloDrawBox(ctx, draft.other_person_roi, '#9fe870', '草稿·其他人', false, width, height);
+  if (state.yoloDraw) {
+    const rect = yoloBoxFromPoints(state.yoloDraw.anchor, state.yoloDraw.current);
+    const labels = {
+      bed_roi: '绘制床区',
+      person_roi: '绘制主人物',
+      other_person_roi: '绘制其他人',
+    };
+    yoloDrawBox(ctx, rect, '#d7ffb0', labels[state.yoloDraw.target] || '绘制', false, width, height);
+  }
+}
+
+function yoloPointerPoint(event) {
+  const canvas = $('yolo-roi-canvas');
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  return {
+    x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+    y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+  };
+}
+
+function yoloBoxFromPoints(start, end) {
+  return [
+    Math.min(start.x, end.x),
+    Math.min(start.y, end.y),
+    Math.max(start.x, end.x),
+    Math.max(start.y, end.y),
+  ];
+}
+
+function yoloPointerDown(event) {
+  if (!state.yoloConfigured || !state.yoloReachable || !state.yoloPreviewAvailable) return;
+  const lease = state.yoloManualLease;
+  if (!lease || lease.state !== 'active' || state.yoloPreviewVariant !== 'current') {
+    yoloSetManualError('请先点击“抓取当前帧”，等冻结画面加载完成后再画框；只能在实际抓取的当前帧上画框，pending 参考帧不能用于手动标定。');
+    return;
+  }
+  if (state.yoloBusy) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  const point = yoloPointerPoint(event);
+  if (!point) return;
+  if (!state.yoloDraft) state.yoloDraft = yoloDraftFrom(yoloCurrent());
+  state.yoloDraw = {
+    pointerId: event.pointerId,
+    target: $('yolo-draw-target').value,
+    anchor: point,
+    current: point,
+  };
+  try {
+    $('yolo-roi-canvas').setPointerCapture(event.pointerId);
+  } catch {
+    // Pointer capture is best-effort; dragging still works while over the canvas.
+  }
+  event.preventDefault();
+  yoloRenderOverlay();
+}
+
+function yoloPointerMove(event) {
+  if (!state.yoloDraw || state.yoloDraw.pointerId !== event.pointerId) return;
+  const point = yoloPointerPoint(event);
+  if (!point) return;
+  state.yoloDraw.current = point;
+  event.preventDefault();
+  yoloRenderOverlay();
+}
+
+function yoloPointerUp(event) {
+  if (!state.yoloDraw || state.yoloDraw.pointerId !== event.pointerId) return;
+  const draw = state.yoloDraw;
+  state.yoloDraw = null;
+  const point = yoloPointerPoint(event) || draw.current;
+  const rect = yoloBoxFromPoints(draw.anchor, point);
+  if (rect[2] - rect[0] < 0.01 || rect[3] - rect[1] < 0.01) {
+    yoloSetManualError('框太小，请重新拖动绘制。');
+    yoloRenderOverlay();
+    return;
+  }
+  if (!state.yoloDraft) state.yoloDraft = yoloDraftFrom(yoloCurrent());
+  state.yoloDraft[draw.target] = rect;
+  state.yoloDraftDirty = true;
+  yoloSetManualError('');
+  yoloRenderDraft();
+  yoloRenderOverlay();
+}
+
+function yoloPointerCancel(event) {
+  if (!state.yoloDraw || state.yoloDraw.pointerId !== event.pointerId) return;
+  state.yoloDraw = null;
+  yoloRenderOverlay();
+}
+
+function yoloLoadCurrentDraft() {
+  state.yoloDraft = yoloDraftFrom(yoloCurrent());
+  state.yoloDraftDirty = false;
+  yoloSetManualError('');
+  yoloRenderDraft();
+  yoloRenderOverlay();
+}
+
+function yoloClearSelectedRoi() {
+  const target = $('yolo-draw-target').value;
+  if (!['bed_roi', 'person_roi', 'other_person_roi'].includes(target)) return;
+  if (!state.yoloDraft) state.yoloDraft = yoloDraftFrom(yoloCurrent());
+  state.yoloDraft[target] = null;
+  state.yoloDraftDirty = true;
+  yoloSetManualError('');
+  yoloRenderDraft();
+  yoloRenderOverlay();
+}
+
+function yoloPreviewLoaded() {
+  const image = $('yolo-preview');
+  if (Number(image.dataset.loadToken || 0) !== state.yoloPreviewRequestId) return;
+  state.yoloPreviewAvailable = true;
+  const manualLease = state.yoloManualLease;
+  if (manualLease && state.yoloPreviewVariant === 'current') {
+    if (
+      manualLease.state === 'loading' &&
+      image.dataset.loadFrameId === manualLease.frameId
+    ) {
+      manualLease.state = 'active';
+      state.yoloPreviewFrameId = manualLease.frameId;
+      yoloUpdateLeaseStatus(manualLease);
+      const empty = $('yolo-preview-empty');
+      if (empty) empty.hidden = true;
+      showToast(`标定帧 #${manualLease.frameId} 已加载，可以开始画框`);
+    } else if (manualLease.state === 'active') {
+      state.yoloPreviewFrameId = manualLease.frameId;
+    }
+    state.yoloPreviewNextFrameId = null;
+  } else {
+    state.yoloPreviewFrameId = state.yoloPreviewNextFrameId;
+    state.yoloPreviewNextFrameId = null;
+  }
+  if (state.yoloPreviewVariant === 'pending' && state.yoloPendingPreviewLoading) {
+    state.yoloLoadedPendingId = state.yoloPendingPreviewLoading;
+    state.yoloPendingPreviewLoading = null;
+  } else if (state.yoloPreviewVariant !== 'pending') {
+    state.yoloLoadedPendingId = null;
+    state.yoloPendingPreviewLoading = null;
+  }
+  if (state.yoloPreviewNextStale && state.yoloPreviewVariant === 'current') {
+    yoloExpireLease('相机帧已陈旧或断流；该预览不能用于手动标定，请重新抓取。');
+    yoloSetManualError('相机帧已陈旧或断流；请等待新帧后重新抓取。');
+  }
+  // If the lease was invalidated while the JPEG was still decoding, do not
+  // let the late load event re-enable drawing on an expired frame.
+  if (manualLease && (manualLease.state === 'failed' || manualLease.state === 'expired')) {
+    state.yoloPreviewAvailable = false;
+  }
+  const empty = $('yolo-preview-empty');
+  if (empty) empty.hidden = true;
+  yoloRenderOverlay();
+  yoloUpdateControls();
+}
+
+function yoloPreviewFailed() {
+  const image = $('yolo-preview');
+  if (Number(image.dataset.loadToken || 0) !== state.yoloPreviewRequestId) return;
+  const manualLease = state.yoloManualLease;
+  if (
+    manualLease &&
+    (manualLease.state === 'loading' || manualLease.state === 'active') &&
+    state.yoloPreviewVariant === 'current'
+  ) {
+    manualLease.state = 'failed';
+    yoloClearLeaseTimer();
+    state.yoloDraw = null;
+    state.yoloPreviewAvailable = false;
+    yoloUpdateLeaseStatus(manualLease);
+    yoloUpdateControls();
+    yoloShowPreviewMessage('标定帧图像加载失败，请重新抓取。');
+    yoloSetManualError('标定帧图像解码/加载失败；请点击“重新抓取”后再画框/保存。');
+    return;
+  }
+  yoloShowPreviewMessage('预览加载失败，请检查 YOLO 服务与 camera2 状态。');
+}
+
+async function yoloReadErrorResponse(response) {
+  let text = '';
+  try {
+    text = await response.text();
+  } catch {
+    text = '';
+  }
+  if (text) {
+    try {
+      const data = JSON.parse(text);
+      if (data && data.detail) {
+        return typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      }
+    } catch {
+      // Non-JSON error body: fall back to the status line below.
+    }
+  }
+  return `HTTP ${response.status}`;
+}
+
+function yoloLeaseInFlight() {
+  return (
+    state.yoloManualLease !== null &&
+    (state.yoloManualLease.state === 'loading' ||
+      state.yoloManualLease.state === 'active')
+  );
+}
+
+async function refreshYoloPreview() {
+  if (!state.yoloConfigured || !state.yoloReachable) return;
+  if (yoloLeaseInFlight()) {
+    // Polling must never replace a frozen frame while it is loading or while
+    // the operator is drawing on it.
+    return;
+  }
+  if (state.yoloPreviewLoading) return;
+  state.yoloPreviewLoading = true;
+  const requestId = ++state.yoloPreviewRequestId;
+  const variant = state.yoloPreviewVariant;
+  const pendingProposalId = variant === 'pending' ? yoloProposalId(yoloPending()) : null;
+  if (variant === 'pending') state.yoloPendingPreviewLoading = pendingProposalId;
+  const params = new URLSearchParams();
+  params.set('variant', variant);
+  if (pendingProposalId) params.set('proposal_id', pendingProposalId);
+  params.set('t', String(Date.now()));
+  try {
+    const response = await authFetch(`/api/yolo/preview?${params.toString()}`, {
+      cache: 'no-store',
+    });
+    if (requestId !== state.yoloPreviewRequestId) return;
+    if (yoloLeaseInFlight()) return;
+    if (!response.ok || response.status !== 200) {
+      const detail = await yoloReadErrorResponse(response);
+      if (response.status === 409) {
+        // The proposal changed, disappeared, or its reference frame is stale:
+        // refresh the pending list instead of letting the user confirm an old
+        // picture.
+        if (variant === 'pending') {
+          state.yoloLoadedPendingId = null;
+          yoloUpdateControls();
+        }
+        loadYoloStatus(true);
+      }
+      throw new Error(detail);
+    }
+    const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (type !== 'image/jpeg') throw new Error('预览返回了非 JPEG 内容');
+    const frameHeader = (response.headers.get('x-yolo-frame-id') || '').trim();
+    state.yoloPreviewNextFrameId =
+      variant === 'current' && yoloFrameIdValid(frameHeader) ? frameHeader : null;
+    state.yoloPreviewNextStale =
+      variant === 'current' && response.headers.get('x-yolo-frame-stale') === '1';
+    const blob = await response.blob();
+    if (requestId !== state.yoloPreviewRequestId) return;
+    if (yoloLeaseInFlight()) return;
+    const nextUrl = URL.createObjectURL(blob);
+    const previousUrl = state.yoloPreviewUrl;
+    state.yoloPreviewUrl = nextUrl;
+    const image = $('yolo-preview');
+    image.dataset.loadToken = String(requestId);
+    image.src = nextUrl;
+    if (previousUrl) URL.revokeObjectURL(previousUrl);
+  } catch (err) {
+    if (requestId !== state.yoloPreviewRequestId) return;
+    yoloShowPreviewMessage(`预览不可用：${err.message}`);
+  } finally {
+    if (requestId === state.yoloPreviewRequestId) state.yoloPreviewLoading = false;
+  }
+}
+
+async function loadYoloStatus(quiet = false) {
+  const requestId = ++state.yoloStatusRequestId;
+  try {
+    const data = await api('/api/yolo/status');
+    if (requestId !== state.yoloStatusRequestId) return false;
+    if (!data || typeof data !== 'object') throw new Error('YOLO 状态响应无效');
+    yoloRenderStatus(data);
+    return true;
+  } catch (err) {
+    if (requestId !== state.yoloStatusRequestId) return false;
+    state.yoloReachable = false;
+    yoloSetState('error', 'YOLO 服务不可达');
+    const message = `YOLO 状态读取失败：${err.message}`;
+    yoloSetError(message);
+    yoloShowPreviewMessage('YOLO 预览不可用');
+    yoloUpdateControls();
+    if (!quiet) showToast(message, true);
+    return false;
+  }
+}
+
+function startYoloPolling() {
+  if (state.yoloStatusTimer) return;
+  state.yoloStatusTimer = setInterval(() => {
+    if (state.activeTab === 'yolo' && !document.hidden) loadYoloStatus(true);
+  }, YOLO_STATUS_POLL_MS);
+  state.yoloPreviewTimer = setInterval(() => {
+    if (state.activeTab === 'yolo' && !document.hidden) refreshYoloPreview();
+  }, YOLO_PREVIEW_POLL_MS);
+}
+
+function stopYoloPolling() {
+  clearInterval(state.yoloStatusTimer);
+  clearInterval(state.yoloPreviewTimer);
+  yoloClearLeaseTimer();
+  state.yoloStatusTimer = null;
+  state.yoloPreviewTimer = null;
+  state.yoloStatusRequestId += 1;
+  state.yoloPreviewRequestId += 1;
+  state.yoloPreviewLoading = false;
+  state.yoloPreviewFrameId = null;
+  state.yoloPreviewNextFrameId = null;
+  state.yoloPreviewNextStale = false;
+  state.yoloLoadedPendingId = null;
+  state.yoloPendingPreviewLoading = null;
+  if (state.yoloPreviewUrl) {
+    URL.revokeObjectURL(state.yoloPreviewUrl);
+    state.yoloPreviewUrl = null;
+  }
+}
+
+async function yoloAction(path, payload, errorPrefix, successMessage, afterSuccess) {
+  state.yoloBusy = true;
+  yoloUpdateControls();
+  yoloSetManualError('');
+  yoloSetError('');
+  try {
+    const result = await api(path, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+    if (afterSuccess) afterSuccess(result);
+    await loadYoloStatus(true);
+    if (state.activeTab === 'yolo') refreshYoloPreview();
+    showToast(successMessage);
+    return result;
+  } catch (err) {
+    let message = `${errorPrefix}：${err.message}`;
+    if (err.status === 409 || err.status === 410) {
+      // The proposal ID changed, disappeared, or the service generation moved:
+      // reload before the operator retries instead of confirming a stale view.
+      await loadYoloStatus(true);
+      if (state.activeTab === 'yolo' && !yoloLeaseInFlight()) {
+        yoloReloadPreview(
+          state.yoloPreviewVariant === 'pending'
+            ? '重新载入提案参考帧…'
+            : '载入最新预览…'
+        );
+      }
+      message = `${errorPrefix}：请求的状态已变化，请重新查看后再操作（${err.message}）`;
+    }
+    yoloSetError(message);
+    showToast(message, true);
+    return null;
+  } finally {
+    state.yoloBusy = false;
+    yoloUpdateControls();
+  }
+}
+
+async function yoloProposeApi() {
+  const result = await yoloAction(
+    '/api/yolo/calibration/api',
+    {},
+    'API 生成建议失败',
+    'API 建议已生成待确认提案'
+  );
+  const pending = yoloPending();
+  const proposalId = yoloProposalId(pending);
+  if (result && pending && proposalId) {
+    const toggle = $('yolo-preview-pending');
+    if (toggle) toggle.checked = true;
+    state.yoloPreviewVariant = 'pending';
+    yoloReloadPreview('载入提案参考帧…');
+  }
+}
+
+async function yoloSaveManual() {
+  const lease = state.yoloManualLease;
+  if (!lease || lease.state !== 'active') {
+    yoloSetManualError('没有已加载且有效的标定帧租约；请点击“重新抓取”，等冻结画面加载完成后再画框/保存，不会使用更新后的帧。');
+    return;
+  }
+  if (state.yoloPreviewVariant !== 'current') {
+    yoloSetManualError('手动标定必须使用冻结的 current 预览帧；请取消 pending 预览后抓取当前帧。');
+    return;
+  }
+  const draft = state.yoloDraft || yoloDraftFrom(yoloCurrent());
+  const bed = yoloRoiCopy(draft.bed_roi);
+  const person = yoloRoiCopy(draft.person_roi);
+  const other = yoloRoiCopy(draft.other_person_roi);
+  if (!bed || !person) {
+    yoloSetManualError('请先绘制床区和主人物区域（两者必填）。');
+    return;
+  }
+  const payload = {
+    bed_roi: bed,
+    person_roi: person,
+    other_person_roi: other || null,
+    frame_id: String(lease.frameId),
+  };
+  const result = await yoloAction(
+    '/api/yolo/calibration/manual',
+    payload,
+    '保存手动标定失败',
+    '手动标定已保存并应用',
+    (result) => {
+      state.yoloDraftDirty = false;
+      if (result && result.current) {
+        state.yoloDraft = yoloDraftFrom(result.current);
+      }
+    }
+  );
+  if (result) {
+    if (state.yoloManualLease === lease) {
+      lease.state = 'used';
+      yoloClearLeaseTimer();
+      yoloUpdateLeaseStatus(lease);
+      state.yoloPreviewAvailable = true;
+      yoloUpdateControls();
+    }
+  }
+}
+
+async function yoloConfirmProposal() {
+  const pending = yoloPending();
+  const proposalId = yoloProposalId(pending);
+  if (!pending || !proposalId) {
+    yoloSetError('没有可确认的提案（缺少 proposal_id）；请刷新后重新查看。');
+    loadYoloStatus(true);
+    return;
+  }
+  if (
+    state.yoloPreviewVariant !== 'pending' ||
+    state.yoloLoadedPendingId !== proposalId ||
+    state.yoloPendingPreviewLoading !== null
+  ) {
+    yoloSetError('请先加载该 pending 提案的参考帧，再确认；不会凭最新轮询结果直接应用。');
+    yoloUpdateControls();
+    return;
+  }
+  await yoloAction(
+    '/api/yolo/calibration/confirm',
+    { proposal_id: proposalId },
+    '确认提案失败',
+    '已确认并应用提案',
+    () => {
+      state.yoloDraftDirty = false;
+      state.yoloLoadedPendingId = null;
+    }
+  );
+}
+
+async function yoloRejectProposal() {
+  const pending = yoloPending();
+  const proposalId = yoloProposalId(pending);
+  if (!pending || !proposalId) {
+    yoloSetError('没有可拒绝的提案（缺少 proposal_id）；请刷新后重新查看。');
+    loadYoloStatus(true);
+    return;
+  }
+  if (
+    state.yoloPreviewVariant !== 'pending' ||
+    state.yoloLoadedPendingId !== proposalId ||
+    state.yoloPendingPreviewLoading !== null
+  ) {
+    yoloSetError('请先加载该 pending 提案的参考帧，再拒绝；不会凭最新轮询结果直接操作。');
+    yoloUpdateControls();
+    return;
+  }
+  await yoloAction(
+    '/api/yolo/calibration/reject',
+    { proposal_id: proposalId },
+    '拒绝提案失败',
+    '已拒绝提案',
+    () => {
+      state.yoloLoadedPendingId = null;
+    }
+  );
+}
+
+async function yoloToggleAuto() {
+  const toggle = $('yolo-auto-toggle');
+  const desired = toggle.checked === true;
+  state.yoloBusy = true;
+  yoloUpdateControls();
+  yoloSetError('');
+  try {
+    await api('/api/yolo/auto-recalibrate', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: desired }),
+    });
+    await loadYoloStatus(true);
+    showToast(desired ? '已开启自动重标定（仅生成待确认提案）' : '已关闭自动重标定');
+  } catch (err) {
+    toggle.checked = !desired;
+    if (err.status === 409) await loadYoloStatus(true);
+    const message = `切换自动重标定失败：${err.message}`;
+    yoloSetError(message);
+    showToast(message, true);
+  } finally {
+    state.yoloBusy = false;
+    yoloUpdateControls();
+  }
+}
+
+// ---- event caption editor / recaption -----------------------------------
+
+function showCaptionError(message) {
+  const el = $('caption-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function showRecaptionError(message) {
+  const el = $('recaption-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function updateCaptionDialogControls() {
+  const event = state.captionEvent;
+  const ready = !!(event && event.has_clip && event.clip_url && event.clip_status === 'ready');
+  const busy = state.captionBusy || state.recaptionBusy;
+  const save = $('caption-save');
+  if (save) save.disabled = busy;
+  const input = $('caption-input');
+  if (input) input.disabled = state.captionBusy || state.recaptionBusy;
+  for (const id of ['recaption-btn', 'recaption-start', 'recaption-end']) {
+    const el = $(id);
+    if (el) el.disabled = !ready || busy;
+  }
+}
+
+function openCaptionDialog(event) {
+  state.captionEvent = event;
+  state.captionBusy = false;
+  state.recaptionBusy = false;
+  const range = eventWindow(event);
+  $('caption-modal-time').textContent = formatRangePrecise(range.start, range.end);
+  $('caption-input').value = event.caption || '';
+  $('recaption-start').value = '';
+  $('recaption-end').value = '';
+  showCaptionError('');
+  showRecaptionError('');
+  $('recaption-note').hidden = true;
+  $('recaption-note').textContent = '';
+  const ready = !!(event.has_clip && event.clip_url && event.clip_status === 'ready');
+  const duration = numberOrNull(event.clip_end_ms) !== null && numberOrNull(event.clip_start_ms) !== null
+    ? Math.max(0, Number(event.clip_end_ms) - Number(event.clip_start_ms))
+    : null;
+  if (ready) {
+    $('recaption-hint').textContent = duration
+      ? `片段已就绪（约 ${formatDuration(duration)}）。可留空使用整个片段，或填写片段内起止秒数。`
+      : '片段已就绪。可留空使用整个片段，或填写片段内起止秒数。';
+  } else {
+    $('recaption-hint').textContent = '事件片段尚未就绪；仍可手动编辑描述，片段就绪后才能重新转述。';
+  }
+  updateCaptionDialogControls();
+  $('caption-dialog').showModal();
+  $('caption-input').focus();
+}
+
+async function saveCaption(event) {
+  event.preventDefault();
+  const current = state.captionEvent;
+  if (!current || state.captionBusy || state.recaptionBusy) return;
+  const caption = $('caption-input').value;
+  if (caption.length > CAPTION_MAX_CHARS) {
+    showCaptionError(`事件描述不能超过 ${CAPTION_MAX_CHARS} 个字符。`);
+    return;
+  }
+  showCaptionError('');
+  state.captionBusy = true;
+  updateCaptionDialogControls();
+  try {
+    const data = await api(`/api/events/${encodeURIComponent(current.id)}/caption`, {
+      method: 'POST',
+      body: JSON.stringify({ caption }),
+    });
+    const updated = data && data.event ? data.event : null;
+    if (
+      updated &&
+      state.captionEvent &&
+      state.captionEvent.id === current.id
+    ) {
+      state.captionEvent = updated;
+      $('caption-input').value = updated.caption || '';
+    }
+    showToast('事件描述已保存');
+    loadEvents(true);
+  } catch (err) {
+    const message = `保存事件描述失败：${err.message}`;
+    if (state.captionEvent && state.captionEvent.id === current.id) {
+      showCaptionError(message);
+    } else {
+      showToast(message, true);
+    }
+  } finally {
+    state.captionBusy = false;
+    updateCaptionDialogControls();
+  }
+}
+
+async function recaptionEvent() {
+  const current = state.captionEvent;
+  if (!current || state.recaptionBusy || state.captionBusy) return;
+  if (!(current.has_clip && current.clip_url && current.clip_status === 'ready')) {
+    showRecaptionError('事件片段尚未就绪，无法重新转述。');
+    return;
+  }
+  const startRaw = $('recaption-start').value.trim();
+  const endRaw = $('recaption-end').value.trim();
+  const payload = {};
+  let startSeconds = null;
+  let endSeconds = null;
+  if (startRaw !== '') {
+    startSeconds = Number(startRaw);
+    if (!Number.isFinite(startSeconds) || startSeconds < 0) {
+      showRecaptionError('开始秒数必须是非负数字。');
+      return;
+    }
+    payload.start_ms = Math.round(startSeconds * 1000);
+  }
+  if (endRaw !== '') {
+    endSeconds = Number(endRaw);
+    if (!Number.isFinite(endSeconds) || endSeconds <= 0) {
+      showRecaptionError('结束秒数必须是大于 0 的数字。');
+      return;
+    }
+    payload.end_ms = Math.round(endSeconds * 1000);
+  }
+  if (startSeconds !== null && endSeconds !== null && endSeconds <= startSeconds) {
+    showRecaptionError('结束秒数必须晚于开始秒数。');
+    return;
+  }
+  showRecaptionError('');
+  $('recaption-note').hidden = true;
+  state.recaptionBusy = true;
+  updateCaptionDialogControls();
+  try {
+    const data = await api(`/api/events/${encodeURIComponent(current.id)}/recaption`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const updated = data && data.event ? data.event : null;
+    const sameEvent = !!(state.captionEvent && state.captionEvent.id === current.id);
+    if (updated && sameEvent) {
+      state.captionEvent = updated;
+      $('caption-input').value = updated.caption || '';
+    }
+    const frames = numberOrNull(data && data.frames);
+    if (sameEvent) {
+      $('recaption-note').hidden = false;
+      $('recaption-note').textContent = frames
+        ? `重新转述完成（${Math.trunc(frames)} 帧），事件描述已更新。`
+        : '重新转述完成，事件描述已更新。';
+    }
+    showToast('重新转述完成');
+    loadEvents(true);
+  } catch (err) {
+    const message = `重新转述失败：${err.message}`;
+    if (state.captionEvent && state.captionEvent.id === current.id) {
+      showRecaptionError(message);
+    } else {
+      showToast(message, true);
+    }
+  } finally {
+    state.recaptionBusy = false;
+    updateCaptionDialogControls();
+  }
 }
 
 // ---- users (用户管理) ----------------------------------------------------
@@ -2266,6 +3746,14 @@ function resetAuditFilters() {
 // ---- tabs / init --------------------------------------------------------
 
 function switchTab(name) {
+  if (
+    state.activeTab === 'yolo' &&
+    name !== 'yolo' &&
+    state.yoloManualLease &&
+    (state.yoloManualLease.state === 'active' || state.yoloManualLease.state === 'loading')
+  ) {
+    yoloExpireLease('已离开 YOLO 页签，标定帧冻结已取消；返回后请重新抓取。');
+  }
   state.activeTab = name;
   document.querySelectorAll('.tab').forEach((tab) => {
     tab.classList.toggle('active', tab.dataset.tab === name);
@@ -2277,6 +3765,10 @@ function switchTab(name) {
     loadEvents();
   } else if (name === 'segments') {
     loadSegments();
+  } else if (name === 'yolo') {
+    loadYoloStatus().then((ok) => {
+      if (ok && state.yoloConfigured) refreshYoloPreview();
+    });
   } else if (name === 'users') {
     loadUsers();
   } else if (name === 'audit') {
@@ -2354,6 +3846,71 @@ function init() {
   $('audit-prev').addEventListener('click', () => changePage('audit', -1));
   $('audit-next').addEventListener('click', () => changePage('audit', 1));
 
+  $('refresh-yolo').addEventListener('click', () => {
+    loadYoloStatus().then((ok) => {
+      if (ok && state.yoloConfigured) refreshYoloPreview();
+    });
+  });
+  $('yolo-propose-api').addEventListener('click', yoloProposeApi);
+  $('yolo-start-manual').addEventListener('click', yoloStartManualLease);
+  $('yolo-save-manual').addEventListener('click', yoloSaveManual);
+  $('yolo-confirm').addEventListener('click', yoloConfirmProposal);
+  $('yolo-reject').addEventListener('click', yoloRejectProposal);
+  $('yolo-load-current').addEventListener('click', yoloLoadCurrentDraft);
+  $('yolo-clear-roi').addEventListener('click', yoloClearSelectedRoi);
+  $('yolo-cancel-lease').addEventListener('click', () => {
+    if (state.yoloManualLease) yoloExpireLease('已取消当前标定帧租约；请重新抓取。');
+    if (state.yoloPreviewVariant === 'pending') {
+      yoloReloadPreview('载入当前预览…');
+    } else if (state.activeTab === 'yolo') {
+      refreshYoloPreview();
+    }
+  });
+  $('yolo-auto-toggle').addEventListener('change', yoloToggleAuto);
+  $('yolo-preview-pending').addEventListener('change', () => {
+    if (yoloLeaseInFlight()) {
+      $('yolo-preview-pending').checked = false;
+      yoloSetError('当前有正在加载或绘制的手动标定帧；请先保存或点击“取消冻结”，再查看 pending 参考帧。');
+      return;
+    }
+    const nextVariant = $('yolo-preview-pending').checked ? 'pending' : 'current';
+    if (nextVariant === 'pending' && !yoloProposalId(yoloPending())) {
+      $('yolo-preview-pending').checked = false;
+      yoloSetError('当前 pending 缺少 proposal_id，无法预览；请刷新后重新查看。');
+      return;
+    }
+    state.yoloPreviewVariant = nextVariant;
+    yoloReloadPreview(
+      nextVariant === 'pending' ? '载入提案参考帧…' : '载入当前预览…'
+    );
+  });
+  const yoloCanvas = $('yolo-roi-canvas');
+  yoloCanvas.addEventListener('pointerdown', yoloPointerDown);
+  yoloCanvas.addEventListener('pointermove', yoloPointerMove);
+  yoloCanvas.addEventListener('pointerup', yoloPointerUp);
+  yoloCanvas.addEventListener('pointercancel', yoloPointerCancel);
+  $('yolo-preview').addEventListener('load', yoloPreviewLoaded);
+  $('yolo-preview').addEventListener('error', yoloPreviewFailed);
+  window.addEventListener('resize', () => {
+    if (state.activeTab === 'yolo') yoloRenderOverlay();
+  });
+
+  $('caption-form').addEventListener('submit', saveCaption);
+  $('recaption-btn').addEventListener('click', recaptionEvent);
+  const captionDialog = $('caption-dialog');
+  $('caption-modal-close').addEventListener('click', () => captionDialog.close());
+  $('caption-cancel').addEventListener('click', () => captionDialog.close());
+  captionDialog.addEventListener('click', (e) => {
+    if (e.target === captionDialog) captionDialog.close();
+  });
+  captionDialog.addEventListener('close', () => {
+    state.captionEvent = null;
+    state.captionBusy = false;
+    state.recaptionBusy = false;
+  });
+  updateCaptionDialogControls();
+  yoloUpdateControls();
+
   const dialog = $('event-dialog');
   const modalVideo = $('event-video');
   $('event-modal-close').addEventListener('click', () => dialog.close());
@@ -2367,18 +3924,35 @@ function init() {
   });
 
   window.addEventListener('pagehide', () => {
+    stopYoloPolling();
     if (state.sessionId) {
       releasePlaybackSession(state.sessionId, true);
     }
   });
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    startYoloPolling();
+    if (state.activeTab === 'yolo') {
+      loadYoloStatus(true).then((ok) => {
+        if (ok && state.yoloConfigured) refreshYoloPreview();
+      });
+    }
+  });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+    if (document.hidden) {
+      yoloExpireLease('页面已隐藏，标定帧冻结已取消；返回后请重新抓取。');
+      return;
+    }
     loadHealth();
     if (state.activeTab === 'events') loadEvents(true);
     if (state.activeTab === 'segments') loadSegments(true);
     if (state.activeTab === 'users') loadUsers(true);
     if (state.activeTab === 'audit') loadAuditLogs(true);
+    if (state.activeTab === 'yolo') {
+      loadYoloStatus(true);
+      refreshYoloPreview();
+    }
   });
 
   loadMe();
@@ -2393,6 +3967,8 @@ function init() {
   state.segmentsTimer = setInterval(() => {
     if (state.activeTab === 'segments' && !document.hidden) loadSegments(true);
   }, SEGMENTS_REFRESH_MS);
+  // Polling is tab-gated and visibility-gated; pagehide stops it entirely.
+  startYoloPolling();
 
   // The main page opens on the RTSP live preview. Muted autoplay is allowed by
   // browsers; the user can unmute or press 实时播放 to restart with sound.

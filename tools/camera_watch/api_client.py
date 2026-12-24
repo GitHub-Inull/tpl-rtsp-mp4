@@ -31,6 +31,7 @@ DEFAULT_MAX_RETRIES = 2
 DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_MAX_OUTPUT_TOKENS = 600
 DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+REASONING_EFFORT_VALUES = frozenset({"none", "low", "medium", "high"})
 
 
 def _is_positive_finite_number(value: Any) -> bool:
@@ -99,6 +100,7 @@ class VisionApiConfig:
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES
     max_in_flight_requests: int = 1
     allow_http: bool = False
+    reasoning_effort: str | None = None
 
     @classmethod
     def from_env(cls, **overrides: Any) -> "VisionApiConfig":
@@ -115,13 +117,28 @@ class VisionApiConfig:
         return cls(**values)
 
 
+def _validate_reasoning_effort(value: Any) -> None:
+    if value is not None and (
+        not isinstance(value, str) or value not in REASONING_EFFORT_VALUES
+    ):
+        raise ApiConfigError(
+            "API reasoning_effort must be one of none, low, medium, high"
+        )
+
+
 def build_vision_request_body(
-    *, model: str, prompt: str, image_jpeg_bytes: bytes, max_tokens: int
+    *,
+    model: str,
+    prompt: str,
+    image_jpeg_bytes: bytes,
+    max_tokens: int,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Build a standard chat-completions request carrying a data-URL image."""
 
+    _validate_reasoning_effort(reasoning_effort)
     encoded = base64.b64encode(image_jpeg_bytes).decode("ascii")
-    return {
+    body: dict[str, Any] = {
         "model": model,
         "messages": [
             {
@@ -138,6 +155,9 @@ def build_vision_request_body(
         "max_tokens": int(max_tokens),
         "temperature": 0,
     }
+    if reasoning_effort is not None:
+        body["reasoning_effort"] = reasoning_effort
+    return body
 
 
 def _extract_message_content(payload: Any, *, max_bytes: int) -> str:
@@ -295,7 +315,12 @@ def _urlopen_transport(
                                 "API request exceeded the hard end-to-end timeout"
                             ) from exc
                         raise ApiTimeoutError("API response read timed out") from exc
-                    except (OSError, http.client.HTTPException, ValueError) as exc:
+                    except (
+                        OSError,
+                        http.client.HTTPException,
+                        ValueError,
+                        AttributeError,
+                    ) as exc:
                         if holder["expired"] or time.monotonic() >= deadline:
                             raise ApiTimeoutError(
                                 "API request exceeded the hard end-to-end timeout"
@@ -320,7 +345,12 @@ def _urlopen_transport(
                 )
         except (socket.timeout, TimeoutError) as exc:
             raise ApiTimeoutError("API response read timed out") from exc
-        except (OSError, http.client.HTTPException) as exc:
+        except (
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            AttributeError,
+        ) as exc:
             raise ApiTransportError("API response read failed") from exc
     finally:
         timer.cancel()
@@ -391,6 +421,7 @@ class VisionApiClient:
             raise ApiConfigError(
                 "API key environment variable name must be a valid identifier"
             )
+        _validate_reasoning_effort(config.reasoning_effort)
         if not _is_positive_finite_number(config.timeout):
             raise ApiConfigError("API timeout must be a finite positive number")
         if (
@@ -495,6 +526,7 @@ class VisionApiClient:
             prompt=prompt,
             image_jpeg_bytes=bytes(image_jpeg_bytes),
             max_tokens=self.config.max_output_tokens,
+            reasoning_effort=self.config.reasoning_effort,
         )
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(

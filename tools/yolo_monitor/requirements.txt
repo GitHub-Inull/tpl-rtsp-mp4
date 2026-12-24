@@ -1,0 +1,15 @@
+# YOLO camera monitoring service dependencies (NOT the NAS runtime).
+# Install only on the Debian YOLO host (or local dev venv).  Do NOT add these
+# to the top-level requirements.txt used by the NAS container.
+#
+# GPU note: install the torch wheel matching your CUDA driver first (see
+# README.md).  The CPU tests do not import torch/ultralytics at all.
+ultralytics==8.3.40
+torch==2.5.1
+fastapi==0.115.6
+uvicorn==0.34.0
+pydantic==2.10.4
+python-multipart==0.0.20
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+PyYAML==6.0.5

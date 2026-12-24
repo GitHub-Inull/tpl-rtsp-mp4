@@ -60,6 +60,7 @@ def test_upgrade_preserves_rows_defaults_and_subsequent_writes(backend_settings)
     assert db.latest_segment_end("camera1") == 3000
     row, = db.pending_events()
     assert (row["id"], row["caption"], row["revision"], row["retry_count"]) == ("event", "original", 1, 0)
+    assert (row["caption_source"], row["caption_version"], row["event_types"]) == (None, 0, None)
     assert row["next_retry_at_ms"] is row["last_attempt_ms"] is row["failure_reason"] is None
     job = db.get_export_job("job")
     assert (job["start_ms"], job["end_ms"], job["status"]) == (1000, 2000, "queued")

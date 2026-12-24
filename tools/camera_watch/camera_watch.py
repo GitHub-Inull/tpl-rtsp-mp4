@@ -1652,6 +1652,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-url", default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--api-key-env", default=None)
+    parser.add_argument(
+        "--reasoning-effort",
+        default=None,
+        help="optional API reasoning_effort: none, low, medium, high",
+    )
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--max-retries", type=int)
     parser.add_argument("--max-response-bytes", type=int)
@@ -1756,6 +1761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("api_url", "url"),
             ("model", "model"),
             ("api_key_env", "api_key_env"),
+            ("reasoning_effort", "reasoning_effort"),
             ("timeout", "timeout"),
             ("max_retries", "max_retries"),
             ("max_response_bytes", "max_response_bytes"),

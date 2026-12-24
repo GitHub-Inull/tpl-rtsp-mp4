@@ -1,0 +1,94 @@
+# YOLO 监控服务示例配置（占位值；不含真实 Key / RTSP 凭据 / 私有路径）
+#
+# 用法：
+#   cp tools/yolo_monitor/config.example.yaml tools/yolo_monitor/config.yaml
+#   # 按部署环境修改 config.yaml（仍不要把密钥写进文件）
+#   export YOLO_SERVICE_TOKEN='<random-internal-token>'
+#   export YOLO_CAMERA_SOURCE='rtsp://<user>:<password>@<camera-host>:554/<path>/stream2'
+#   export NAS_API_URL='http://<nas-host>:<port>'
+#   export API_TOKEN='<nas-event-ingest-token>'
+#   export YOLO_VISION_API_KEY='<optional-vision-api-key>'
+#   .venv/bin/python -m tools.yolo_monitor.app --config tools/yolo_monitor/config.yaml
+#
+# 所有密钥只从环境变量读取；本文件只放环境变量名。相对路径相对于本文件所在目录。
+# 旧的 tools/camera_watch 的 bed/door 标定与本服务无关，也不会被自动导入。
+
+camera_id: "camera2"                    # 标定/内部相机标识（旧 camera_watch 目录不重命名）
+stream_id: "camera2"                    # 源/流标识：camera2 子码流 /stream2
+event_camera_id: "camera1"              # 上报 NAS 的 camera_id，必须等于 NAS CAMERA_ID（默认 camera1）
+store: "./data/calibration.json"       # 独立于 camera_watch/data/camera.json
+reference_dir: "./data/refs"            # 参考帧目录（必须位于 store 目录内）
+source: "env:YOLO_CAMERA_SOURCE"        # camera2 子码流；示例值见上面的注释
+service_token_env: "YOLO_SERVICE_TOKEN" # 内部服务 Bearer Token 的环境变量名
+auto_recalibrate: false                 # 持久化文件不存在时的初始值；默认关闭
+
+models:
+  detector_path: "yolov8n.pt"           # 首次运行由 Ultralytics 准备/下载，或改为本地绝对路径
+  pose_path: "yolov8n-pose.pt"
+  device: "auto"                        # auto / cpu / cuda:0；不可用时降级 CPU 并记录
+  confidence: 0.35
+  pose_confidence: 0.30
+  iou: 0.45
+  image_size: 640
+
+camera:
+  loop_interval_seconds: 0.20           # 后台单路读取/检测循环间隔
+  reconnect_seconds: 2.0
+  read_failures_before_reconnect: 3
+  read_timeout_ms: 5000
+  frame_lease_max_count: 8               # 手动标定帧 lease 表最大条目（超出淘汰最旧）
+  frame_lease_max_ttl_seconds: 30.0      # lease 最大 TTL；/preview?lease_seconds=N 会按此上限截断
+  # 服务每次启动生成随机 lease_epoch，lease ID（lease:<epoch>:<seq>）不能跨重启复用；旧 ID 在新实例会被拒绝。
+
+events:
+  bed_motion_confirm_frames: 2          # 大幅动作连续确认帧数
+  other_person_confirm_frames: 1        # 其他人进入连续确认帧数
+  duplicate_iou: 0.7                    # 同一人重复检测框去重阈值
+  person_roi_min_overlap: 0.3           # 主人物检测框与 person_roi 的最小覆盖比例
+  baseline_persons: 1                   # 允许的基线人数；多于此触发 other_person
+  bbox_center_threshold: 0.02           # bbox 中心位移阈值（归一化坐标）
+  bbox_area_threshold: 0.15             # bbox 面积相对变化阈值
+  keypoint_threshold: 0.015             # 姿态关键点平均位移阈值（归一化坐标）
+  keypoint_min_visible: 3               # 参与姿态运动判定的最少可见关键点数
+  frame_diff_threshold: 0.04            # 无姿态时的帧差兜底阈值（0..1）
+  end_grace_seconds: 2.0                # 无活动后多久结束事件
+  cooldown_seconds: 30.0                # 事件冷却/自动重标触发冷却
+  max_duration_seconds: 120.0           # 单个事件最大时长
+  min_event_duration_ms: 1              # 单帧/同秒事件的最小正时长（毫秒）
+  max_thumbnail_bytes: 2097152          # 峰值 JPEG 上限（NAS 缩略图限制 2 MiB）
+  event_queue_maxsize: 32               # 有界事件队列容量
+  shutdown_flush_seconds: 5.0           # 停止时等待事件 worker 结算的时限
+
+roi_limits:
+  bed_min_area: 0.02
+  bed_max_area: 0.95
+  person_min_area: 0.01
+  person_max_area: 0.95
+  other_person_min_area: 0.005
+  other_person_max_area: 0.9
+  min_person_bed_overlap: 0.1           # person_roi 被 bed_roi 覆盖的最小比例
+  max_other_person_iou: 0.5             # other_person_roi 与 bed/person 的最大 IoU
+
+nas:
+  api_url_env: "NAS_API_URL"            # 例如 http://<nas-host>:<port>
+  api_token_env: "API_TOKEN"            # 事件上报 Bearer Token 的环境变量名
+  camera_id_env: "NAS_CAMERA_ID"        # 可选：若设置则用于在 /status 对比 event_camera_id（NAS 的 CAMERA_ID）
+  timeout: 10.0
+  max_retries: 2
+  max_response_bytes: 65536
+
+vision:
+  url: "https://api.example.invalid/v1/chat/completions"  # 占位值；替换为实际 OpenAI 兼容端点
+  model: "vision-model-placeholder"
+  api_key_env: "YOLO_VISION_API_KEY"    # 环境变量名；未设置 Key 时 caption_configured=false
+  timeout: 30.0
+  max_retries: 2
+  max_response_bytes: 1048576
+  max_output_tokens: 600
+  max_image_bytes: 8388608
+  max_in_flight_requests: 1
+  allow_http: false                     # 内网明文端点才显式改为 true
+  reasoning_effort: "none"              # none / low / medium / high
+  grid: 4                               # 标定建议的网格（整数或 "NxM"，2..8）
+  max_clip_bytes: 33554432              # /caption/clip 上传大小上限（字节）
+  max_clip_frames: 3                    # 每次采样 1-3 帧
