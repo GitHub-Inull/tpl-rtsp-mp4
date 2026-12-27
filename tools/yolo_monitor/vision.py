@@ -27,9 +27,11 @@ ALLOWED_PROPOSAL_FIELDS = frozenset(
         "bed_roi",
         "person_roi",
         "other_person_roi",
+        "sofa_roi",
         "bed",
         "person",
         "other_person",
+        "sofa",
         "confidence",
         "notes",
     }
@@ -59,6 +61,7 @@ class Proposal:
     other_person_roi: list[float] | None
     confidence: float
     notes: str = ""
+    sofa_roi: list[float] | None = None
 
 
 def build_vision_client(
@@ -106,13 +109,15 @@ def build_proposal_prompt(grid: "int | str | GridSpec" = 4) -> str:
         "Return ONLY one JSON object (no markdown, no prose) with exactly these "
         "fields:\n"
         '{"bed_roi": <region>, "person_roi": <region>, '
+        '"sofa_roi": <region or null>, '
         '"other_person_roi": <region or null>, "confidence": <0..1>, '
         '"notes": "<optional short note>"}\n\n'
         "A <region> is either a non-empty list of grid cell labels such as "
         '["C2", "C3"] or a normalised bounding box [x0, y0, x1, y1] with '
         "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1. bed_roi is the bed area and "
         "person_roi is the area where the main person lies on the bed; both are "
-        "required. other_person_roi is the area where other people usually "
+        "required. sofa_roi is the sofa area and may be null if there is no such "
+        "area. other_person_roi is the area where other people usually "
         "appear and may be null if there is no such area. There is no door "
         "region. Choose the smallest set of cells or box that covers each "
         "region and use confidence to express how certain you are. Do not "
@@ -212,9 +217,15 @@ def parse_proposal_response(
         spec=spec,
         required=False,
     )
+    sofa = _region_from_model(
+        _pick_field(payload, "sofa_roi", "sofa"),
+        kind="sofa_roi",
+        spec=spec,
+        required=False,
+    )
     assert bed is not None and person is not None
     try:
-        rois = validate_calibration_rois(bed, person, other, limits)
+        rois = validate_calibration_rois(bed, person, other, limits, sofa)
     except RoiValidationError as exc:
         raise ProposalParseError(str(exc)) from None
     confidence = payload.get("confidence", 0.5)
@@ -231,6 +242,7 @@ def parse_proposal_response(
         other_person_roi=rois.other_person_roi,
         confidence=float(confidence),
         notes=notes[:500],
+        sofa_roi=rois.sofa_roi,
     )
 
 

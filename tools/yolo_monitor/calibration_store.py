@@ -39,6 +39,7 @@ ALLOWED_ENTRY_KEYS = frozenset(
         "bed_roi",
         "person_roi",
         "other_person_roi",
+        "sofa_roi",
         "confidence",
         "source",
         "reference",
@@ -310,6 +311,7 @@ class CalibrationStore:
             entry.get("person_roi"),
             entry.get("other_person_roi"),
             self.limits,
+            entry.get("sofa_roi"),
         )
         confidence = entry.get("confidence")
         if (
@@ -356,6 +358,7 @@ class CalibrationStore:
             "bed_roi": rois.bed_roi,
             "person_roi": rois.person_roi,
             "other_person_roi": rois.other_person_roi,
+            "sofa_roi": rois.sofa_roi,
             "confidence": float(confidence),
             "source": source,
             "reference": reference,
@@ -657,11 +660,12 @@ class CalibrationStore:
         expected_base_version: int,
         expected_auto_generation: int,
         source_created_at: str | None = None,
+        sofa_roi: Any = None,
     ) -> dict[str, Any]:
         """Create one pending proposal without touching current or an existing pending."""
 
         rois = validate_calibration_rois(
-            bed_roi, person_roi, other_person_roi, self.limits
+            bed_roi, person_roi, other_person_roi, self.limits, sofa_roi
         )
         if source not in {"api", "auto"}:
             raise ValueError("proposal source must be api or auto")
@@ -708,6 +712,7 @@ class CalibrationStore:
                 "bed_roi": rois.bed_roi,
                 "person_roi": rois.person_roi,
                 "other_person_roi": rois.other_person_roi,
+                "sofa_roi": rois.sofa_roi,
                 "confidence": float(confidence),
                 "source": source,
                 "reference": copy.deepcopy(checked_reference),
@@ -731,11 +736,12 @@ class CalibrationStore:
         actor: str | None,
         reference: Mapping[str, Any] | None,
         confidence: float = 1.0,
+        sofa_roi: Any = None,
     ) -> dict[str, Any]:
         """Apply a human-confirmed manual calibration immediately."""
 
         rois = validate_calibration_rois(
-            bed_roi, person_roi, other_person_roi, self.limits
+            bed_roi, person_roi, other_person_roi, self.limits, sofa_roi
         )
         operator = validate_actor(actor, default="web")
         if (
@@ -763,6 +769,7 @@ class CalibrationStore:
                 "bed_roi": rois.bed_roi,
                 "person_roi": rois.person_roi,
                 "other_person_roi": rois.other_person_roi,
+                "sofa_roi": rois.sofa_roi,
                 "confidence": float(confidence),
                 "source": "manual",
                 "reference": copy.deepcopy(checked_reference),

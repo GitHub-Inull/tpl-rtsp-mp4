@@ -1927,6 +1927,7 @@ function yoloDraftFrom(calibration) {
   return {
     bed_roi: yoloRoiCopy(source.bed_roi),
     person_roi: yoloRoiCopy(source.person_roi),
+    sofa_roi: yoloRoiCopy(source.sofa_roi),
     other_person_roi: yoloRoiCopy(source.other_person_roi),
   };
 }
@@ -1964,6 +1965,7 @@ function yoloFillRoiSummary(target, calibration, emptyText, metaLines) {
   const rows = [
     ['bed_roi', '床区'],
     ['person_roi', '主人物'],
+    ['sofa_roi', '沙发'],
     ['other_person_roi', '其他人'],
   ];
   for (const [key, label] of rows) {
@@ -2614,12 +2616,18 @@ function yoloRenderOverlay() {
     // The preview image overlays the pending ROI; show current for comparison.
     yoloDrawBox(ctx, current && current.bed_roi, '#51d6c1', '当前·床区', true, width, height);
     yoloDrawBox(ctx, current && current.person_roi, '#51d6c1', '当前·主人物', true, width, height);
+    if (current && current.sofa_roi) {
+      yoloDrawBox(ctx, current.sofa_roi, '#51d6c1', '当前·沙发', true, width, height);
+    }
     if (current && current.other_person_roi) {
       yoloDrawBox(ctx, current.other_person_roi, '#51d6c1', '当前·其他人', true, width, height);
     }
   } else if (pending) {
     yoloDrawBox(ctx, pending.bed_roi, '#f0b35b', 'pending·床区', true, width, height);
     yoloDrawBox(ctx, pending.person_roi, '#f0b35b', 'pending·主人物', true, width, height);
+    if (pending.sofa_roi) {
+      yoloDrawBox(ctx, pending.sofa_roi, '#f0b35b', 'pending·沙发', true, width, height);
+    }
     if (pending.other_person_roi) {
       yoloDrawBox(ctx, pending.other_person_roi, '#f0b35b', 'pending·其他人', true, width, height);
     }
@@ -2627,12 +2635,14 @@ function yoloRenderOverlay() {
   const draft = state.yoloDraft || {};
   yoloDrawBox(ctx, draft.bed_roi, '#9fe870', '草稿·床区', false, width, height);
   yoloDrawBox(ctx, draft.person_roi, '#9fe870', '草稿·主人物', false, width, height);
+  yoloDrawBox(ctx, draft.sofa_roi, '#9fe870', '草稿·沙发', false, width, height);
   yoloDrawBox(ctx, draft.other_person_roi, '#9fe870', '草稿·其他人', false, width, height);
   if (state.yoloDraw) {
     const rect = yoloBoxFromPoints(state.yoloDraw.anchor, state.yoloDraw.current);
     const labels = {
       bed_roi: '绘制床区',
       person_roi: '绘制主人物',
+      sofa_roi: '绘制沙发',
       other_person_roi: '绘制其他人',
     };
     yoloDrawBox(ctx, rect, '#d7ffb0', labels[state.yoloDraw.target] || '绘制', false, width, height);
@@ -2730,7 +2740,7 @@ function yoloLoadCurrentDraft() {
 
 function yoloClearSelectedRoi() {
   const target = $('yolo-draw-target').value;
-  if (!['bed_roi', 'person_roi', 'other_person_roi'].includes(target)) return;
+  if (!['bed_roi', 'person_roi', 'sofa_roi', 'other_person_roi'].includes(target)) return;
   if (!state.yoloDraft) state.yoloDraft = yoloDraftFrom(yoloCurrent());
   state.yoloDraft[target] = null;
   state.yoloDraftDirty = true;
@@ -3017,6 +3027,7 @@ async function yoloSaveManual() {
   const draft = state.yoloDraft || yoloDraftFrom(yoloCurrent());
   const bed = yoloRoiCopy(draft.bed_roi);
   const person = yoloRoiCopy(draft.person_roi);
+  const sofa = yoloRoiCopy(draft.sofa_roi);
   const other = yoloRoiCopy(draft.other_person_roi);
   if (!bed || !person) {
     yoloSetManualError('请先绘制床区和主人物区域（两者必填）。');
@@ -3025,6 +3036,7 @@ async function yoloSaveManual() {
   const payload = {
     bed_roi: bed,
     person_roi: person,
+    sofa_roi: sofa || null,
     other_person_roi: other || null,
     frame_id: String(lease.frameId),
   };

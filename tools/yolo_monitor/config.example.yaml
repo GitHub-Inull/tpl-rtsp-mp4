@@ -66,6 +66,8 @@ roi_limits:
   person_max_area: 0.95
   other_person_min_area: 0.005
   other_person_max_area: 0.9
+  sofa_min_area: 0.005
+  sofa_max_area: 0.9
   min_person_bed_overlap: 0.1           # person_roi 被 bed_roi 覆盖的最小比例
   max_other_person_iou: 0.5             # other_person_roi 与 bed/person 的最大 IoU
 

@@ -1,4 +1,4 @@
-"""Normalised ROI validation for bed / main person / other person.
+"""Normalised ROI validation for bed / main person / other person / sofa.
 
 ROIs are ``[x0, y0, x1, y1]`` in normalised image coordinates with
 ``0 <= x0 < x1 <= 1`` and ``0 <= y0 < y1 <= 1``.  There is deliberately no
@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 from tools.camera_watch.models import NormalizedRoi, roi_iou
 
-ROI_KEYS = ("bed_roi", "person_roi", "other_person_roi")
+ROI_KEYS = ("bed_roi", "person_roi", "other_person_roi", "sofa_roi")
 
 
 class RoiValidationError(ValueError):
@@ -37,6 +37,8 @@ class YoloRoiLimits:
     person_max_area: float = 0.95
     other_person_min_area: float = 0.005
     other_person_max_area: float = 0.9
+    sofa_min_area: float = 0.005
+    sofa_max_area: float = 0.9
     min_person_bed_overlap: float = 0.1
     max_other_person_iou: float = 0.5
 
@@ -55,6 +57,7 @@ class YoloRoiLimits:
                 self.other_person_min_area,
                 self.other_person_max_area,
             ),
+            ("sofa_min_area", "sofa_max_area", self.sofa_min_area, self.sofa_max_area),
         )
         for min_name, max_name, minimum, maximum in pairs:
             for name, value in ((min_name, minimum), (max_name, maximum)):
@@ -125,6 +128,7 @@ class ValidatedRois:
     bed_roi: list[float]
     person_roi: list[float]
     other_person_roi: list[float] | None
+    sofa_roi: list[float] | None = None
 
     def to_dict(self) -> dict[str, list[float] | None]:
         return {
@@ -135,6 +139,7 @@ class ValidatedRois:
                 if self.other_person_roi is not None
                 else None
             ),
+            "sofa_roi": list(self.sofa_roi) if self.sofa_roi is not None else None,
         }
 
 
@@ -143,6 +148,7 @@ def validate_calibration_rois(
     person_roi: Any,
     other_person_roi: Any = None,
     limits: YoloRoiLimits | None = None,
+    sofa_roi: Any = None,
 ) -> ValidatedRois:
     """Validate the full bed/person/other triple as one coherent schema."""
 
@@ -172,10 +178,15 @@ def validate_calibration_rois(
             )
         if roi_iou(other, bed) > float(limits.max_other_person_iou):
             raise RoiValidationError("other_person_roi overlaps bed_roi too much")
+    sofa: NormalizedRoi | None = None
+    if sofa_roi is not None:
+        sofa = _normalize_roi(sofa_roi, "sofa_roi")
+        _check_area("sofa", sofa, limits.sofa_min_area, limits.sofa_max_area)
     return ValidatedRois(
         bed_roi=bed.to_list(),
         person_roi=person.to_list(),
         other_person_roi=other.to_list() if other is not None else None,
+        sofa_roi=sofa.to_list() if sofa is not None else None,
     )
 
 

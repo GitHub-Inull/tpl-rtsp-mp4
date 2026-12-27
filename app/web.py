@@ -270,6 +270,7 @@ class YoloManualCalibration(BaseModel):
     bed_roi: list[Any]
     person_roi: list[Any]
     other_person_roi: list[Any] | None = None
+    sofa_roi: list[Any] | None = None
     # Required lease frame identity.  The YOLO service issues an opaque,
     # per-process-epoch string ID (for example ``lease:<epoch>:<seq>``); never
     # accept a number or coerce it.  The strict pattern rejects path/control/
@@ -3220,6 +3221,11 @@ def yolo_calibration_manual(
             if body.other_person_roi is None
             else _yolo_roi(body.other_person_roi, "other_person_roi")
         )
+        sofa_roi = (
+            None
+            if body.sofa_roi is None
+            else _yolo_roi(body.sofa_roi, "sofa_roi")
+        )
     except HTTPException as exc:
         _audit(
             request,
@@ -3233,6 +3239,7 @@ def yolo_calibration_manual(
         "bed_roi": bed_roi,
         "person_roi": person_roi,
         "other_person_roi": other_roi,
+        "sofa_roi": sofa_roi,
         "actor": user["username"],
         "frame_id": body.frame_id.strip(),
     }

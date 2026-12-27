@@ -515,6 +515,7 @@ def test_yolo_actions_forward_actor_and_audit(client, web, monkeypatch):
     assert calls[1]["payload"] == {
         "bed_roi": BED,
         "person_roi": PERSON,
+        "sofa_roi": None,
         "other_person_roi": None,
         "actor": "test-admin",
         "frame_id": LEASE_FRAME_ID,

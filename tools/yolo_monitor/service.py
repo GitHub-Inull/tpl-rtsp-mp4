@@ -1378,6 +1378,7 @@ class MonitorService:
                 proposal.bed_roi,
                 proposal.person_roi,
                 proposal.other_person_roi,
+                sofa_roi=proposal.sofa_roi,
                 confidence=proposal.confidence,
                 source="auto",
                 actor="auto",
@@ -1502,6 +1503,7 @@ class MonitorService:
                 proposal.bed_roi,
                 proposal.person_roi,
                 proposal.other_person_roi,
+                sofa_roi=proposal.sofa_roi,
                 confidence=proposal.confidence,
                 source=source,
                 actor=operator,
@@ -1598,6 +1600,7 @@ class MonitorService:
         actor: str | None = None,
         *,
         frame_id: Any,
+        sofa_roi: Any = None,
     ) -> dict[str, Any]:
         try:
             operator = validate_actor(actor, default="web")
@@ -1605,7 +1608,11 @@ class MonitorService:
             raise ValidationError("actor is invalid") from None
         try:
             validate_calibration_rois(
-                bed_roi, person_roi, other_person_roi, self.settings.roi_limits
+                bed_roi,
+                person_roi,
+                other_person_roi,
+                self.settings.roi_limits,
+                sofa_roi,
             )
         except RoiValidationError as exc:
             raise ValidationError(str(exc)) from None
@@ -1624,6 +1631,7 @@ class MonitorService:
                 other_person_roi,
                 actor=operator,
                 reference=reference,
+                sofa_roi=sofa_roi,
             )
             snapshot = self.store.snapshot()
         except ReferenceError:
@@ -1983,6 +1991,9 @@ class MonitorService:
             other = rois.get("other_person_roi")
             if other is not None:
                 draw_roi(other, (255, 0, 255), "other_person")
+            sofa = rois.get("sofa_roi")
+            if sofa is not None:
+                draw_roi(sofa, (255, 0, 0), "sofa")
         for pose in poses:
             for x, y, score in pose.keypoints:
                 if score >= KEYPOINT_MIN_SCORE:

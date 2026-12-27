@@ -50,6 +50,7 @@ class ManualCalibrationBody(BaseModel):
     bed_roi: Any
     person_roi: Any
     other_person_roi: Any = None
+    sofa_roi: Any = None
     actor: str | None = None
     frame_id: str
 
@@ -214,6 +215,7 @@ def _build_router() -> APIRouter:
             body.bed_roi,
             body.person_roi,
             body.other_person_roi,
+            sofa_roi=body.sofa_roi,
             actor=body.actor,
             frame_id=body.frame_id,
         )

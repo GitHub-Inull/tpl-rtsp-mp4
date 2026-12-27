@@ -323,11 +323,12 @@
           </div>
           <div class="yolo-manual">
             <h3>手动标定</h3>
-            <p class="section-note muted">先点击“抓取当前帧”冻结一张 lease 帧（预览轮询暂停），再在冻结画面上拖动绘制所选区域。手动标定只能绑定这次冻结的帧；过期/断流后必须重新抓取，不会使用更新的帧。床区与主人物必填，其他人可选；保存即人工确认并直接应用。</p>
+            <p class="section-note muted">先点击“抓取当前帧”冻结一张 lease 帧（预览轮询暂停），再在冻结画面上拖动绘制所选区域。手动标定只能绑定这次冻结的帧；过期/断流后必须重新抓取，不会使用更新的帧。床区与主人物必填，沙发和其他人可选；保存即人工确认并直接应用。</p>
             <label class="yolo-draw-target">要绘制的区域
               <select id="yolo-draw-target">
                 <option value="bed_roi">床区 (bed)</option>
                 <option value="person_roi">主人物 (person)</option>
+                <option value="sofa_roi">沙发 (sofa，可选)</option>
                 <option value="other_person_roi">其他人 (other_person，可选)</option>
               </select>
             </label>
