@@ -3029,12 +3029,12 @@ async function yoloSaveManual() {
   const person = yoloRoiCopy(draft.person_roi);
   const sofa = yoloRoiCopy(draft.sofa_roi);
   const other = yoloRoiCopy(draft.other_person_roi);
-  if (!bed || !person) {
-    yoloSetManualError('请先绘制床区和主人物区域（两者必填）。');
+  if ((!bed && !sofa) || !person) {
+    yoloSetManualError('请先绘制主人物，并至少绘制床区或沙发区之一；主人物区域至少有 10% 被床区/沙发区覆盖。');
     return;
   }
   const payload = {
-    bed_roi: bed,
+    bed_roi: bed || null,
     person_roi: person,
     sofa_roi: sofa || null,
     other_person_roi: other || null,

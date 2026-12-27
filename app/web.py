@@ -267,7 +267,7 @@ class YoloManualCalibration(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
-    bed_roi: list[Any]
+    bed_roi: list[Any] | None = None
     person_roi: list[Any]
     other_person_roi: list[Any] | None = None
     sofa_roi: list[Any] | None = None
@@ -3214,7 +3214,11 @@ def yolo_calibration_manual(
     user: dict[str, Any] = Depends(require_session),
 ):
     try:
-        bed_roi = _yolo_roi(body.bed_roi, "bed_roi")
+        bed_roi = (
+            None
+            if body.bed_roi is None
+            else _yolo_roi(body.bed_roi, "bed_roi")
+        )
         person_roi = _yolo_roi(body.person_roi, "person_roi")
         other_roi = (
             None

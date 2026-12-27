@@ -16,8 +16,11 @@ import pytest
 
 from test_yolo_helpers import (
     BED,
+    OFF_SOFA_PERSON,
     OTHER,
     PERSON,
+    SOFA,
+    SOFA_PERSON,
     FakeCaptionClient,
     FakeDetector,
     FakeNas,
@@ -1277,3 +1280,285 @@ def test_lease_ids_are_safe_strings_and_malformed_ids_are_422(tmp_path):
             service.apply_manual(BED, PERSON, None, actor="web", frame_id=bad)
     with pytest.raises(ValidationError):
         service.apply_manual(BED, PERSON, None, actor="web", frame_id=123)
+
+# ---- sofa / bed effective-area semantics ---------------------------------
+
+
+def _counting_detector(service):
+    """Wrap the fake detector to expose the bbox of the tracked main person."""
+
+    class _Recording(FakeDetector):
+        def __init__(self, inner):
+            super().__init__(inner.detections)
+            self._inner = inner
+            self._service = service
+
+        def detect(self, frame):
+            result = super().detect(frame)
+            return result
+
+    return _Recording(service._detector)
+
+
+def test_sofa_effective_calibration_tracks_motion_without_detection(tmp_path):
+    """Sofa is the effective area when person_roi lies on the sofa (bed absent)."""
+
+    settings = make_settings(
+        tmp_path, events={"bed_motion_confirm_frames": 1, "end_grace_seconds": 0.5}
+    )
+    nas = FakeNas()
+    service, clock, store = make_service(
+        tmp_path,
+        settings=settings,
+        detector=FakeDetector([detection(SOFA_PERSON, 0.9)]),
+        pose=FakePose([]),
+        nas_client=nas,
+    )
+    service.process_frame(make_frame(30), now=clock.monotonic(), wall=clock.wall())
+    current = service.apply_manual(
+        None,
+        SOFA_PERSON,
+        None,
+        actor="web",
+        frame_id=lease_current(service),
+        sofa_roi=SOFA,
+    )["current"]
+    assert current["bed_roi"] is None
+    assert current["sofa_roi"] == SOFA
+    assert current["effective_area"] == "sofa"
+
+    # Person in the sofa ROI: main person is tracked, no other_person, no bed_motion.
+    service.process_frame(make_frame(30), now=clock.monotonic(), wall=clock.wall())
+    service.process_frame(make_frame(30), now=clock.monotonic(), wall=clock.wall())
+    assert service.wait_idle(2.0)
+    assert nas.payloads == []
+    assert service._other_streak == 0
+    assert service._motion_streak == 0
+
+    # No person detected, image changes: the frame-diff fallback uses the sofa
+    # area (not the always-None bed_roi) and still drives bed_motion.
+    service._detector.detections = []
+    clock.advance(1.0)
+    service.process_frame(make_frame(45), now=clock.monotonic(), wall=clock.wall())
+    clock.advance(1.0)
+    service.process_frame(make_frame(46), now=clock.monotonic(), wall=clock.wall())
+    clock.advance(1.0)
+    service.process_frame(make_frame(46), now=clock.monotonic(), wall=clock.wall())
+    assert service.wait_idle(2.0)
+    assert [p["event_types"] for p in nas.payloads] == [["bed_motion"]]
+
+
+def test_person_roi_has_priority_over_the_effective_area(tmp_path):
+    """A detection inside person_roi outranks one that is only in the area."""
+
+    settings = make_settings(
+        tmp_path, events={"bed_motion_confirm_frames": 1, "end_grace_seconds": 1.0}
+    )
+    detector = FakeDetector([detection([0.0, 0.0, 0.05, 0.05], 0.9)])
+    service, clock, _ = make_service(tmp_path, settings=settings, detector=detector)
+    service.process_frame(make_frame(31), now=clock.monotonic(), wall=clock.wall())
+    # Sofa calibration whose person_roi is a small region inside the sofa.
+    small_person = [0.45, 0.45, 0.65, 0.6]
+    service.apply_manual(
+        None,
+        small_person,
+        None,
+        actor="web",
+        frame_id=lease_current(service),
+        sofa_roi=SOFA,
+    )
+    # A person whose centre is in the sofa area but outside person_roi is only
+    # the fallback: without another candidate it is still the main person.
+    outside = [0.8, 0.5, 0.95, 0.85]
+    detector.detections = [detection(outside, 0.9)]
+    service.process_frame(make_frame(31), now=clock.monotonic(), wall=clock.wall())
+    assert service._prev_main_bbox == pytest.approx(outside, abs=1e-9)
+    assert service._other_streak == 0
+
+    # When a person inside person_roi exists, it wins even with a lower
+    # confidence because person_roi has the first priority.
+    inside = [0.5, 0.47, 0.55, 0.55]
+    detector.detections = [detection(outside, 0.95), detection(inside, 0.5)]
+    service.process_frame(make_frame(31), now=clock.monotonic(), wall=clock.wall())
+    assert service._prev_main_bbox == pytest.approx(inside, abs=1e-9)
+
+
+def test_bed_and_sofa_together_use_the_area_holding_the_person(tmp_path):
+    """Legacy/combined entries: the person's area is the effective one."""
+
+    settings = make_settings(
+        tmp_path, events={"bed_motion_confirm_frames": 1, "end_grace_seconds": 1.0}
+    )
+    service, clock, _ = make_service(tmp_path, settings=settings)
+    service.process_frame(make_frame(32), now=clock.monotonic(), wall=clock.wall())
+    current = service.apply_manual(
+        BED,
+        SOFA_PERSON,
+        None,
+        actor="web",
+        frame_id=lease_current(service),
+        sofa_roi=SOFA,
+    )["current"]
+    assert current["effective_area"] == "sofa"
+    assert current["bed_roi"] == BED and current["sofa_roi"] == SOFA
+
+    # Explicit override wins over the derived area.
+    service.process_frame(make_frame(32), now=clock.monotonic(), wall=clock.wall())
+    overridden = service.apply_manual(
+        BED,
+        SOFA_PERSON,
+        None,
+        actor="web",
+        frame_id=lease_current(service),
+        sofa_roi=SOFA,
+        effective_area="bed",
+    )["current"]
+    assert overridden["effective_area"] == "bed"
+
+
+def test_sofa_area_only_proposal_becomes_pending_with_sofa_effective(tmp_path):
+    proposal_json = json.dumps(
+        {
+            "bed_roi": None,
+            "sofa_roi": SOFA,
+            "person_roi": SOFA_PERSON,
+            "other_person_roi": None,
+            "confidence": 0.8,
+        }
+    )
+    caption = FakeCaptionClient(proposal_json)
+    service, clock, store = make_service(
+        tmp_path, settings=make_settings(tmp_path), caption_client=caption
+    )
+    service.process_frame(make_frame(33), now=clock.monotonic(), wall=clock.wall())
+    result = service.propose_api("web")
+    pending = result["pending"]
+    assert pending["bed_roi"] is None
+    assert pending["sofa_roi"] == SOFA
+    assert pending["effective_area"] == "sofa"
+    assert store.current is None
+    confirmed = service.confirm("web", pending["proposal_id"])
+    assert confirmed["current"]["bed_roi"] is None
+    assert confirmed["current"]["effective_area"] == "sofa"
+
+
+def test_proposal_with_both_areas_keeps_only_the_persons_area(tmp_path):
+    # Model returns the bed and the sofa plus a person on the sofa: the sofa
+    # is the effective area and the bed is dropped from the proposal.
+    on_sofa = json.dumps(
+        {
+            "bed_roi": BED,
+            "sofa_roi": SOFA,
+            "person_roi": SOFA_PERSON,
+            "confidence": 0.8,
+        }
+    )
+    caption = FakeCaptionClient(on_sofa)
+    service, clock, store = make_service(
+        tmp_path, settings=make_settings(tmp_path), caption_client=caption
+    )
+    service.process_frame(make_frame(34), now=clock.monotonic(), wall=clock.wall())
+    pending = service.propose_api("web")["pending"]
+    assert pending["bed_roi"] is None and pending["sofa_roi"] == SOFA
+    assert pending["effective_area"] == "sofa"
+
+    # A person on the bed keeps the bed and drops the sofa.
+    on_bed = json.dumps(
+        {
+            "bed_roi": BED,
+            "sofa_roi": SOFA,
+            "person_roi": PERSON,
+            "confidence": 0.8,
+        }
+    )
+    caption2 = FakeCaptionClient(on_bed)
+    service2, clock2, store2 = make_service(
+        tmp_path / "bed", settings=make_settings(tmp_path / "bed"), caption_client=caption2
+    )
+    service2.process_frame(make_frame(34), now=clock2.monotonic(), wall=clock2.wall())
+    pending2 = service2.propose_api("web")["pending"]
+    assert pending2["bed_roi"] == BED and pending2["sofa_roi"] is None
+    assert pending2["effective_area"] == "bed"
+
+
+def test_proposal_requires_ten_percent_person_coverage(tmp_path):
+    caption = FakeCaptionClient(
+        json.dumps(
+            {
+                "bed_roi": BED,
+                "person_roi": [0.0, 0.0, 0.1, 0.1],
+                "confidence": 0.8,
+            }
+        )
+    )
+    service, clock, store = make_service(
+        tmp_path, settings=make_settings(tmp_path), caption_client=caption
+    )
+    service.process_frame(make_frame(35), now=clock.monotonic(), wall=clock.wall())
+    with pytest.raises(UpstreamError):
+        service.propose_api("web")
+    assert store.pending is None
+
+
+def test_auto_proposal_with_sofa_area_keeps_effective_area(tmp_path):
+    settings = make_settings(tmp_path, events={"cooldown_seconds": 5.0})
+    proposal_json = json.dumps(
+        {
+            "bed_roi": None,
+            "sofa_roi": SOFA,
+            "person_roi": SOFA_PERSON,
+            "confidence": 0.8,
+        }
+    )
+    caption = FakeCaptionClient(proposal_json)
+    shifted_flag = {"value": False}
+    service, clock, store = make_service(
+        tmp_path,
+        settings=settings,
+        detector=FakeDetector([]),
+        caption_client=caption,
+        shift_detector_factory=lambda ref: (lambda frame: shifted_flag["value"]),
+    )
+    frame = make_frame(36)
+    service.process_frame(frame, now=clock.monotonic(), wall=clock.wall())
+    service.apply_manual(
+        None, SOFA_PERSON, None, actor="web", frame_id=lease_current(service), sofa_roi=SOFA
+    )
+    service.set_auto_recalibrate(True)
+    shifted_flag["value"] = True
+    clock.advance(1.0)
+    service.process_frame(frame, now=clock.monotonic(), wall=clock.wall())
+    assert service.wait_idle(2.0)
+    pending = store.pending
+    assert pending is not None and pending["source"] == "auto"
+    assert pending["bed_roi"] is None and pending["sofa_roi"] == SOFA
+    assert pending["effective_area"] == "sofa"
+    assert store.current["version"] == 1
+
+
+def test_manual_requires_an_area_and_ten_percent_within_it(tmp_path):
+    service, clock, store = make_service(tmp_path, settings=make_settings(tmp_path))
+    service.process_frame(make_frame(37), now=clock.monotonic(), wall=clock.wall())
+    lease = lease_current(service)
+    with pytest.raises(ValidationError) as excinfo:
+        service.apply_manual(None, PERSON, None, actor="web", frame_id=lease)
+    assert "bed_roi or sofa_roi is required" in str(excinfo.value)
+    with pytest.raises(ValidationError) as excinfo:
+        service.apply_manual(None, [0.0, 0.0, 0.3, 0.3], None, actor="web", frame_id=lease, sofa_roi=SOFA)
+    assert "covered by sofa_roi" in str(excinfo.value)
+    with pytest.raises(ValidationError) as excinfo:
+        service.apply_manual(BED, [0.0, 0.0, 0.1, 0.1], None, actor="web", frame_id=lease)
+    assert "covered by bed_roi" in str(excinfo.value)
+    assert store.current is None
+def test_proposal_prompt_mentions_sofa_and_the_priority(tmp_path):
+    caption = FakeCaptionClient("{}")
+    service, clock, _ = make_service(
+        tmp_path, settings=make_settings(tmp_path), caption_client=caption
+    )
+    service.process_frame(make_frame(38), now=clock.monotonic(), wall=clock.wall())
+    with pytest.raises(UpstreamError):
+        service.propose_api("web")
+    prompt = caption.calls[0][0]
+    assert "sofa_roi" in prompt and "bed_roi" in prompt
+    assert "first priority" in prompt
+    assert "10%" in prompt

@@ -29,7 +29,13 @@ EXAMPLE = ROOT / "tools" / "yolo_monitor" / "config.example.yaml"
 BED = [0.1, 0.2, 0.9, 0.9]
 PERSON = [0.2, 0.3, 0.8, 0.85]
 OTHER = [0.0, 0.0, 0.3, 0.3]
-
+SOFA = [0.4, 0.35, 0.95, 0.9]
+# A person region on the sofa past the bed's right edge: BED covers 0 % of it
+# and SOFA 100 %.  Legacy fixtures keep using PERSON, which lies on the bed.
+SOFA_PERSON = [0.88, 0.40, 0.98, 0.86]
+# A person region in the sofa/bed overlap (BED 100 %, SOFA 33 %): the bed is
+# the default area and the sofa alone does not reach the 10 % coverage.
+OFF_SOFA_PERSON = [0.2, 0.45, 0.5, 0.9]
 
 class FakeClock:
     def __init__(self, start: float = 1000.0) -> None:

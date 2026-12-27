@@ -18,7 +18,13 @@ from tools.camera_watch.calibrate import (
 )
 
 from .config import ConfigError, ServiceSettings, vision_configured
-from .rois import RoiValidationError, YoloRoiLimits, validate_calibration_rois
+from .rois import (
+    RoiValidationError,
+    ValidatedRois,
+    YoloRoiLimits,
+    normalize_proposal_areas,
+    validate_calibration_rois,
+)
 
 CAPTION_PROMPT_VERSION = "yolo-caption-v1"
 PROPOSAL_PROMPT_VERSION = "yolo-proposal-v1"
@@ -51,17 +57,18 @@ CLIP_CAPTION_PROMPT = (
 
 
 class ProposalParseError(ValueError):
-    """The vision API response was not a valid bed/person/other proposal."""
+    """The vision API response was not a valid bed/sofa/person/other proposal."""
 
 
 @dataclass(frozen=True)
 class Proposal:
-    bed_roi: list[float]
+    bed_roi: list[float] | None
     person_roi: list[float]
     other_person_roi: list[float] | None
     confidence: float
     notes: str = ""
     sofa_roi: list[float] | None = None
+    effective_area: str = "bed"
 
 
 def build_vision_client(
@@ -108,20 +115,23 @@ def build_proposal_prompt(grid: "int | str | GridSpec" = 4) -> str:
         f"left to right, so cells run from {first} to {last}.\n\n"
         "Return ONLY one JSON object (no markdown, no prose) with exactly these "
         "fields:\n"
-        '{"bed_roi": <region>, "person_roi": <region>, '
-        '"sofa_roi": <region or null>, '
-        '"other_person_roi": <region or null>, "confidence": <0..1>, '
-        '"notes": "<optional short note>"}\n\n'
+        '{"bed_roi": <region or null>, "sofa_roi": <region or null>, '
+        '"person_roi": <region>, "other_person_roi": <region or null>, '
+        '"confidence": <0..1>, "notes": "<optional short note>"}\n\n'
         "A <region> is either a non-empty list of grid cell labels such as "
         '["C2", "C3"] or a normalised bounding box [x0, y0, x1, y1] with '
-        "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1. bed_roi is the bed area and "
-        "person_roi is the area where the main person lies on the bed; both are "
-        "required. sofa_roi is the sofa area and may be null if there is no such "
-        "area. other_person_roi is the area where other people usually "
-        "appear and may be null if there is no such area. There is no door "
-        "region. Choose the smallest set of cells or box that covers each "
-        "region and use confidence to express how certain you are. Do not "
-        "include any other text."
+        "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1. person_roi is the area where "
+        "the main person lies and is required. The area holding the main person "
+        "is the first priority: if the person is on the sofa, set sofa_roi to "
+        "that sofa area and set bed_roi to null; if the person is on the bed, "
+        "set bed_roi to that bed area and set sofa_roi to null. Do not return "
+        "the other area when the person is not on it; bed is the default area "
+        "only when the person is on a bed. person_roi must be at least 10% "
+        "covered by the person's area. other_person_roi is the area where "
+        "other people usually appear and may be null if there is no such "
+        "area. There is no door region. Choose the smallest set of cells or box "
+        "that covers each region and use confidence to express how certain you "
+        "are. Do not include any other text."
     )
 
 
@@ -180,13 +190,68 @@ def _pick_field(payload: Mapping[str, Any], canonical: str, alias: str) -> Any:
     return None
 
 
+def _normalized_proposal_rois(
+    bed: Any, person: Any, other: Any, limits: YoloRoiLimits, sofa: Any = None
+) -> ValidatedRois:
+    """Pick the proposal's single area (bed or sofa), then validate it."""
+
+    bed, person, sofa = normalize_proposal_areas(bed, person, sofa, limits)
+    try:
+        return validate_calibration_rois(
+            bed, person, other, limits, sofa, require_coverage=True
+        )
+    except RoiValidationError as exc:
+        raise ProposalParseError(str(exc)) from None
+
+
+def normalize_proposal_payload(
+    payload: Mapping[str, Any],
+    limits: YoloRoiLimits | None = None,
+) -> dict[str, Any]:
+    """Normalise an already-parsed proposal object to the single-area form.
+
+    Only bed/person/other_person/sofa/confidence/notes are kept.  Exactly one
+    of ``bed_roi``/``sofa_roi`` stays non-null: the area the main person lies
+    in (bed on a tie).  Invalid geometry raises ``ProposalParseError``.
+    """
+
+    limits = limits or YoloRoiLimits()
+    unknown = set(payload) - ALLOWED_PROPOSAL_FIELDS
+    if unknown:
+        raise ProposalParseError("vision API response contains unknown fields")
+    bed = _pick_field(payload, "bed_roi", "bed")
+    person = _pick_field(payload, "person_roi", "person")
+    other = _pick_field(payload, "other_person_roi", "other_person")
+    sofa = _pick_field(payload, "sofa_roi", "sofa")
+    if not isinstance(person, list) or not person:
+        raise ProposalParseError("person_roi is required")
+    rois = _normalized_proposal_rois(bed, person, other, limits, sofa)
+    confidence = payload.get("confidence", 0.5)
+    if not _is_number(confidence) or not (0.0 <= float(confidence) <= 1.0):
+        raise ProposalParseError("confidence must be a number within [0, 1]")
+    notes = payload.get("notes", "")
+    if notes is None:
+        notes = ""
+    if not isinstance(notes, str):
+        raise ProposalParseError("notes must be a string")
+    return {
+        "bed_roi": rois.bed_roi,
+        "sofa_roi": rois.sofa_roi,
+        "person_roi": rois.person_roi,
+        "other_person_roi": rois.other_person_roi,
+        "confidence": float(confidence),
+        "notes": notes[:500],
+        "effective_area": rois.effective_area,
+    }
+
+
 def parse_proposal_response(
     text: Any,
     grid: "int | str | GridSpec" = 4,
     *,
     limits: YoloRoiLimits | None = None,
 ) -> Proposal:
-    """Parse and validate the model's JSON bed/person/other proposal."""
+    """Parse and validate the model's JSON bed/sofa/person/other proposal."""
 
     spec = GridSpec.from_value(grid)
     limits = limits or YoloRoiLimits()
@@ -203,7 +268,7 @@ def parse_proposal_response(
         _pick_field(payload, "bed_roi", "bed"),
         kind="bed_roi",
         spec=spec,
-        required=True,
+        required=False,
     )
     person = _region_from_model(
         _pick_field(payload, "person_roi", "person"),
@@ -223,11 +288,9 @@ def parse_proposal_response(
         spec=spec,
         required=False,
     )
-    assert bed is not None and person is not None
-    try:
-        rois = validate_calibration_rois(bed, person, other, limits, sofa)
-    except RoiValidationError as exc:
-        raise ProposalParseError(str(exc)) from None
+    if bed is None and sofa is None:
+        raise ProposalParseError("bed_roi or sofa_roi is required")
+    rois = _normalized_proposal_rois(bed, person, other, limits, sofa)
     confidence = payload.get("confidence", 0.5)
     if not _is_number(confidence) or not (0.0 <= float(confidence) <= 1.0):
         raise ProposalParseError("confidence must be a number within [0, 1]")
@@ -243,6 +306,7 @@ def parse_proposal_response(
         confidence=float(confidence),
         notes=notes[:500],
         sofa_roi=rois.sofa_roi,
+        effective_area=rois.effective_area,
     )
 
 
@@ -266,5 +330,6 @@ __all__ = [
     "build_vision_client",
     "encode_grid_frame",
     "event_caption_prompt",
+    "normalize_proposal_payload",
     "parse_proposal_response",
 ]

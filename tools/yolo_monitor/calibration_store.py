@@ -1,9 +1,10 @@
 """Versioned, validated, atomic calibration storage for the YOLO service.
 
 The store is independent from ``tools/camera_watch/data/camera.json``.  Its
-schema contains ``bed_roi``, ``person_roi`` and optional ``other_person_roi``;
-there is deliberately no ``door_roi``.  Pending API/auto proposals never
-replace the current calibration until confirmed.
+schema contains optional ``bed_roi`` / ``sofa_roi`` (at least one of them, with
+``effective_area`` telling which one holds the main person), ``person_roi`` and
+optional ``other_person_roi``; there is deliberately no ``door_roi``.  Pending
+API/auto proposals never replace the current calibration until confirmed.
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .rois import (
+    AREA_KEYS,
     RoiValidationError,
     YoloRoiLimits,
+    effective_area_from_rois,
     validate_calibration_rois,
 )
 
@@ -40,6 +43,7 @@ ALLOWED_ENTRY_KEYS = frozenset(
         "person_roi",
         "other_person_roi",
         "sofa_roi",
+        "effective_area",
         "confidence",
         "source",
         "reference",
@@ -306,12 +310,26 @@ class CalibrationStore:
             or auto_generation < 0
         ):
             raise ValueError("auto_generation must be a non-negative integer")
+        effective = entry.get("effective_area")
+        if effective is None:
+            # Older ledgers (bed/person/sofa without effective_area) are read
+            # by deriving which area the main person region belongs to.
+            effective = effective_area_from_rois(
+                {
+                    "bed_roi": entry.get("bed_roi"),
+                    "person_roi": entry.get("person_roi"),
+                    "sofa_roi": entry.get("sofa_roi"),
+                }
+            )
+        elif effective not in AREA_KEYS:
+            raise ValueError("effective_area must be bed or sofa")
         rois = validate_calibration_rois(
             entry.get("bed_roi"),
             entry.get("person_roi"),
             entry.get("other_person_roi"),
             self.limits,
             entry.get("sofa_roi"),
+            effective=effective,
         )
         confidence = entry.get("confidence")
         if (
@@ -359,6 +377,7 @@ class CalibrationStore:
             "person_roi": rois.person_roi,
             "other_person_roi": rois.other_person_roi,
             "sofa_roi": rois.sofa_roi,
+            "effective_area": rois.effective_area,
             "confidence": float(confidence),
             "source": source,
             "reference": reference,
@@ -661,11 +680,17 @@ class CalibrationStore:
         expected_auto_generation: int,
         source_created_at: str | None = None,
         sofa_roi: Any = None,
+        effective_area: str | None = None,
     ) -> dict[str, Any]:
         """Create one pending proposal without touching current or an existing pending."""
 
         rois = validate_calibration_rois(
-            bed_roi, person_roi, other_person_roi, self.limits, sofa_roi
+            bed_roi,
+            person_roi,
+            other_person_roi,
+            self.limits,
+            sofa_roi,
+            effective=effective_area,
         )
         if source not in {"api", "auto"}:
             raise ValueError("proposal source must be api or auto")
@@ -713,6 +738,7 @@ class CalibrationStore:
                 "person_roi": rois.person_roi,
                 "other_person_roi": rois.other_person_roi,
                 "sofa_roi": rois.sofa_roi,
+                "effective_area": rois.effective_area,
                 "confidence": float(confidence),
                 "source": source,
                 "reference": copy.deepcopy(checked_reference),
@@ -737,11 +763,17 @@ class CalibrationStore:
         reference: Mapping[str, Any] | None,
         confidence: float = 1.0,
         sofa_roi: Any = None,
+        effective_area: str | None = None,
     ) -> dict[str, Any]:
         """Apply a human-confirmed manual calibration immediately."""
 
         rois = validate_calibration_rois(
-            bed_roi, person_roi, other_person_roi, self.limits, sofa_roi
+            bed_roi,
+            person_roi,
+            other_person_roi,
+            self.limits,
+            sofa_roi,
+            effective=effective_area,
         )
         operator = validate_actor(actor, default="web")
         if (
@@ -770,6 +802,7 @@ class CalibrationStore:
                 "person_roi": rois.person_roi,
                 "other_person_roi": rois.other_person_roi,
                 "sofa_roi": rois.sofa_roi,
+                "effective_area": rois.effective_area,
                 "confidence": float(confidence),
                 "source": "manual",
                 "reference": copy.deepcopy(checked_reference),

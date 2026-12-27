@@ -60,6 +60,7 @@ from .nas import NasEventClient
 from .rois import (
     RoiValidationError,
     center_inside,
+    effective_area_from_rois,
     overlap_fraction,
     validate_calibration_rois,
 )
@@ -965,25 +966,59 @@ class MonitorService:
         if self._shift_reference_version != current_version:
             self._refresh_shift_reference_locked(current)
 
-        bed_roi = tuple(float(value) for value in current["bed_roi"])
-        person_roi = tuple(float(value) for value in current["person_roi"])
-        other_roi = (
-            tuple(float(value) for value in current["other_person_roi"])
-            if current.get("other_person_roi") is not None
-            else None
-        )
+        bed_roi = _valid_bbox(current.get("bed_roi"))
+        sofa_roi = _valid_bbox(current.get("sofa_roi"))
+        person_roi = _valid_bbox(current.get("person_roi"))
+        other_roi = _valid_bbox(current.get("other_person_roi"))
         cfg = self.settings.events
-
+        effective = effective_area_from_rois(
+            {
+                "bed_roi": bed_roi,
+                "person_roi": person_roi,
+                "sofa_roi": sofa_roi,
+                "effective_area": current.get("effective_area"),
+            }
+        )
+        effective_roi = sofa_roi if effective == "sofa" else bed_roi
+        if person_roi is None:
+            # A calibration without a usable main person area cannot drive the
+            # state machine; drop the previous main-person tracking.
+            self._prev_main_bbox = None
+            self._prev_pose_keypoints = None
+            self._prev_frame = frame.copy()
+            return emissions, None
+        # The main person area has the first priority: a detection whose centre
+        # lies in person_roi (and which overlaps it enough) is the main person.
+        # A detection whose centre lies in the calibration's effective area
+        # (bed or sofa) is accepted as the main person only when no person_roi
+        # match exists, so both bed and sofa calibrations work the same way.
         main: Detection | None = None
         best_overlap = 0.0
-        for detection in detections:
+        in_person_roi = [
+            detection for detection in detections if center_inside(detection.bbox, person_roi)
+        ]
+        for detection in in_person_roi:
             overlap = overlap_fraction(detection.bbox, person_roi)
-            if overlap >= float(cfg.person_roi_min_overlap) and (
-                overlap > best_overlap
-                or (overlap == best_overlap and main is not None and detection.confidence > main.confidence)
+            if overlap < float(cfg.person_roi_min_overlap):
+                continue
+            if main is None or overlap > best_overlap or (
+                overlap == best_overlap and detection.confidence > main.confidence
             ):
                 main = detection
                 best_overlap = overlap
+        if main is None and effective_roi is not None:
+            fallback_overlap = 0.0
+            for detection in detections:
+                if detection in in_person_roi:
+                    continue
+                if not center_inside(detection.bbox, effective_roi):
+                    continue
+                overlap = overlap_fraction(detection.bbox, effective_roi)
+                if main is None or overlap > fallback_overlap or (
+                    overlap == fallback_overlap and detection.confidence > main.confidence
+                ):
+                    main = detection
+                    fallback_overlap = overlap
 
         person_count = len(detections)
         max_confidence = max((d.confidence for d in detections), default=0.0)
@@ -995,8 +1030,11 @@ class MonitorService:
             other_trigger = True
         for detection in detections:
             in_main = center_inside(detection.bbox, person_roi)
+            in_area = effective_roi is not None and center_inside(
+                detection.bbox, effective_roi
+            )
             in_other = other_roi is not None and center_inside(detection.bbox, other_roi)
-            if not (in_main or in_other):
+            if not (in_main or in_area or in_other):
                 other_trigger = True
 
         motion_score = 0.0
@@ -1038,9 +1076,15 @@ class MonitorService:
             if pose_score is not None:
                 components.append(pose_score)
             else:
-                diff = _frame_diff(self._prev_frame, frame, person_roi)
+                diff = _frame_diff(self._prev_frame, frame, effective_roi or person_roi)
                 components.append(diff / float(cfg.frame_diff_threshold))
             motion_score = max(components)
+            motion_above = motion_score >= 1.0
+
+        if self._prev_frame is not None and (main is None or self._prev_main_bbox is None):
+            diff = _frame_diff(self._prev_frame, frame, effective_roi or person_roi)
+            diff_score = diff / float(cfg.frame_diff_threshold)
+            motion_score = max(motion_score, diff_score)
             motion_above = motion_score >= 1.0
 
         if motion_above:
@@ -1379,6 +1423,7 @@ class MonitorService:
                 proposal.person_roi,
                 proposal.other_person_roi,
                 sofa_roi=proposal.sofa_roi,
+                effective_area=proposal.effective_area,
                 confidence=proposal.confidence,
                 source="auto",
                 actor="auto",
@@ -1504,6 +1549,7 @@ class MonitorService:
                 proposal.person_roi,
                 proposal.other_person_roi,
                 sofa_roi=proposal.sofa_roi,
+                effective_area=proposal.effective_area,
                 confidence=proposal.confidence,
                 source=source,
                 actor=operator,
@@ -1601,6 +1647,7 @@ class MonitorService:
         *,
         frame_id: Any,
         sofa_roi: Any = None,
+        effective_area: str | None = None,
     ) -> dict[str, Any]:
         try:
             operator = validate_actor(actor, default="web")
@@ -1613,6 +1660,7 @@ class MonitorService:
                 other_person_roi,
                 self.settings.roi_limits,
                 sofa_roi,
+                effective=effective_area,
             )
         except RoiValidationError as exc:
             raise ValidationError(str(exc)) from None
@@ -1632,6 +1680,7 @@ class MonitorService:
                 actor=operator,
                 reference=reference,
                 sofa_roi=sofa_roi,
+                effective_area=effective_area,
             )
             snapshot = self.store.snapshot()
         except ReferenceError:
@@ -1986,7 +2035,9 @@ class MonitorService:
             )
 
         if isinstance(rois, Mapping):
-            draw_roi(rois.get("bed_roi"), (255, 128, 0), "bed")
+            bed = rois.get("bed_roi")
+            if bed is not None:
+                draw_roi(bed, (255, 128, 0), "bed")
             draw_roi(rois.get("person_roi"), (0, 255, 0), "person_roi")
             other = rois.get("other_person_roi")
             if other is not None:

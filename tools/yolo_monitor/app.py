@@ -47,10 +47,13 @@ class ActorBody(BaseModel):
 
 class ManualCalibrationBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    bed_roi: Any
+    # At least one of bed_roi / sofa_roi is required; the area the main person
+    # lies in is the effective one (effective_area may name it explicitly).
+    bed_roi: Any = None
     person_roi: Any
     other_person_roi: Any = None
     sofa_roi: Any = None
+    effective_area: str | None = None
     actor: str | None = None
     frame_id: str
 
@@ -216,6 +219,7 @@ def _build_router() -> APIRouter:
             body.person_roi,
             body.other_person_roi,
             sofa_roi=body.sofa_roi,
+            effective_area=body.effective_area,
             actor=body.actor,
             frame_id=body.frame_id,
         )
