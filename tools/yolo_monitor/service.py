@@ -9,6 +9,7 @@ auto-switch generation; only explicit confirm/manual actions change current.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import math
 import queue
@@ -462,6 +463,7 @@ class MonitorService:
         self._frame_leases: dict[str, _FrameLease] = {}
         self._lease_sequence = 0
         self._gone_leases: dict[str, _GoneLease] = {}
+        self._preview_cache: dict[Any, tuple[bytes, int | None, float | None]] = {}
 
         self._events: queue.Queue[_EventEmission] = queue.Queue(
             maxsize=int(settings.events.event_queue_maxsize)
@@ -487,8 +489,15 @@ class MonitorService:
                 "leases_expired",
                 "leases_evicted",
                 "leases_consumed",
+                "inference_skips",
+                "pose_skips",
+                "sharpness_skips",
             )
         }
+        self._last_inference_warning = 0.0
+        self._last_pose_warning = 0.0
+        self._last_frame_warning = 0.0
+        self._preview_cache_calibration: int | None = None
 
         if self._nas_camera_id and self._nas_camera_id != settings.event_camera_id:
             LOGGER.warning(
@@ -525,6 +534,21 @@ class MonitorService:
     def _set_error(self, message: str) -> None:
         with self._lock:
             self._last_error = message
+
+    def _warn_rate_limited(self, kind: str, message: str, *args: Any) -> None:
+        """Keep failure logs usable without one line per camera frame."""
+        now = self._monotonic()
+        with self._lock:
+            attr = {
+                "detector": "_last_inference_warning",
+                "pose": "_last_pose_warning",
+                "frame": "_last_frame_warning",
+            }.get(kind, "_last_inference_warning")
+            last = float(getattr(self, attr, 0.0))
+            if now - last < 10.0:
+                return
+            setattr(self, attr, now)
+        LOGGER.warning(message, *args)
 
     # ------------------------------------------------------------ frame leases
     def _purge_leases_locked(self, now: float, *, keep_gone: bool = True) -> None:
@@ -582,6 +606,7 @@ class MonitorService:
     def _clear_leases_locked(self) -> None:
         self._frame_leases.clear()
         self._gone_leases.clear()
+        self._preview_cache.clear()
 
     # --------------------------------------------------------------- workers
     def _ensure_workers(self) -> None:
@@ -800,7 +825,7 @@ class MonitorService:
                     self.process_frame(frame)
                 except Exception as exc:
                     self._set_error("frame processing failed")
-                    LOGGER.warning("frame processing failed (%s)", type(exc).__name__)
+                    self._warn_rate_limited("frame", "frame processing failed (%s)", type(exc).__name__)
                 self._stop_event.wait(interval)
         finally:
             try:
@@ -844,16 +869,33 @@ class MonitorService:
         except Exception as exc:
             raw_detections = []
             detection_error = "detector failed"
-            LOGGER.warning("detector failed (%s)", type(exc).__name__)
+            self._warn_rate_limited("detector", "detector failed (%s)", type(exc).__name__)
         detections = _normalise_detections(
             raw_detections, self.settings.events.duplicate_iou
         )
-        try:
-            raw_poses = self._pose.estimate(frame)
-        except Exception as exc:
+        # Pose is only useful when there is a person detection and a
+        # calibrated main-person/effective area. Running the full-frame pose
+        # model on empty scenes was pure fixed cost; frame-diff fallback remains
+        # available when no pose is produced.
+        pose_area_present = True
+        if detections:
+            try:
+                pose_snapshot = self.store.snapshot()
+                pose_area_present = pose_snapshot.get("current") is not None
+            except StoreError:
+                pose_area_present = True
+        can_pose = bool(detections) and pose_area_present and self._pose is not None
+        if can_pose:
+            try:
+                raw_poses = self._pose.estimate(frame)
+            except Exception as exc:
+                raw_poses = []
+                detection_error = detection_error or "pose estimator failed"
+                self._warn_rate_limited("pose", "pose estimator failed (%s)", type(exc).__name__)
+        else:
             raw_poses = []
-            detection_error = detection_error or "pose estimator failed"
-            LOGGER.warning("pose estimator failed (%s)", type(exc).__name__)
+            with self._lock:
+                self._bump("pose_skips")
         poses = _normalise_poses(raw_poses)
 
         emissions: list[_EventEmission] = []
@@ -1098,9 +1140,13 @@ class MonitorService:
         motion_active = self._motion_streak >= int(cfg.bed_motion_confirm_frames)
         other_active = self._other_streak >= int(cfg.other_person_confirm_frames)
         any_activity = motion_above or other_trigger
-        peak_candidate = self._peak_score(
-            frame, motion_score, motion_above, other_trigger, detections, main
-        )
+        peak_candidate = 0.0
+        if any_activity or self._active_event is not None:
+            peak_candidate = self._peak_score(
+                frame, motion_score, motion_above, other_trigger, detections, main
+            )
+        else:
+            self._bump("sharpness_skips")
 
         if self._active_event is not None:
             event = self._active_event
@@ -1890,6 +1936,7 @@ class MonitorService:
         if variant not in {"current", "pending", "raw"}:
             raise ValidationError("invalid preview variant")
         lease_ttl = self._validated_lease_ttl(lease_seconds)
+        cache_key = None
         if variant == "pending":
             try:
                 snapshot = self.store.snapshot()
@@ -1961,6 +2008,10 @@ class MonitorService:
             lease_id: int | None = None
             created_ttl: float | None = None
             stale = stale_reason is not None
+            source_frame_mono = self._latest_frame_mono
+            source_frame_generation = self._latest_frame_generation
+            source_detections = list(self._latest_detections)
+            source_poses = list(self._latest_poses)
             if lease_ttl is not None:
                 lease = self._create_lease_locked(
                     frame,
@@ -1971,6 +2022,39 @@ class MonitorService:
                 )
                 lease_id = lease.lease_id
                 created_ttl = lease_ttl
+            if variant != "raw" and lease_ttl is None:
+                # Determine the calibration revision without holding a second
+                # deep copy while encoding; the store has its own validated
+                # mtime/size cache.
+                try:
+                    rois_for_key = self.store.snapshot().get("current")
+                    calibration_version = (
+                        int(rois_for_key.get("version", 0))
+                        if isinstance(rois_for_key, Mapping)
+                        else -1
+                    )
+                except (StoreError, TypeError, ValueError):
+                    rois_for_key = None
+                    calibration_version = -2
+                cache_key = (
+                    variant,
+                    source_frame_id,
+                    source_frame_mono,
+                    source_frame_generation,
+                    json.dumps(rois_for_key, sort_keys=True, default=str),
+                    tuple(source_detections),
+                    tuple(source_poses),
+                    stale,
+                )
+                # The cache key includes every rendered input.  Invalidate it
+                # eagerly when calibration changes so a same-named file/frame
+                # after a manual edit can never serve an older overlay.
+                if getattr(self, "_preview_cache_calibration", None) != calibration_version:
+                    self._preview_cache.clear()
+                    self._preview_cache_calibration = calibration_version
+                cached = self._preview_cache.get(cache_key)
+                if cached is not None:
+                    return cached + (stale,)
         if variant != "raw":
             rois: Mapping[str, Any] | None = None
             try:
@@ -1982,6 +2066,9 @@ class MonitorService:
         encoded = _encode_jpeg(frame, 85)
         if encoded is None:
             raise UnavailableError("camera frame could not be encoded")
+        if cache_key is not None:
+            self._preview_cache.clear()
+            self._preview_cache[cache_key] = (encoded, None, None)
         # For non-lease previews the header identifies the captured source
         # frame; only leased previews return a unique edit-lease id.
         preview_frame_id = lease_id if lease_id is not None else source_frame_id

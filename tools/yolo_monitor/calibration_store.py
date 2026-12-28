@@ -209,6 +209,12 @@ class CalibrationStore:
         self._initial_auto = bool(initial_auto_recalibrate)
         self.max_reference_bytes = max_reference_bytes
         self._lock = threading.RLock()
+        # Cached validated document and the filesystem identity it came from.
+        # A read is still done first in _read_locked so corruption/foreign
+        # writes are never hidden; unchanged files avoid JSON parsing and the
+        # full schema validation twice per frame.
+        self._cache_key: tuple[int, int, int, int] | None = None
+        self._cache_config: dict[str, Any] | None = None
 
         raw_ref_dir = (
             Path(reference_dir).expanduser()
@@ -467,8 +473,20 @@ class CalibrationStore:
     def _read_locked(self) -> dict[str, Any]:
         if self.path.is_symlink():
             raise ConfigCorruptError("calibration config must not be a symlink")
-        if not self.path.exists():
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
             return self._default_config()
+        except OSError as exc:
+            raise ConfigCorruptError("calibration config could not be read") from exc
+        key = (
+            int(stat.st_mtime_ns),
+            int(stat.st_size),
+            int(stat.st_ino),
+            int(stat.st_dev),
+        )
+        if self._cache_config is not None and self._cache_key == key:
+            return copy.deepcopy(self._cache_config)
         try:
             text = self.path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -480,9 +498,14 @@ class CalibrationStore:
                 "calibration config is not valid JSON; refusing to overwrite it"
             ) from exc
         try:
-            return self.validate_config(raw)
+            validated = self.validate_config(raw)
         except (ValueError, TypeError, RoiValidationError) as exc:
             raise ConfigCorruptError("calibration config failed validation") from exc
+        # Cache only validated documents; a corrupt/foreign file must remain
+        # observable on every request until it is repaired.
+        self._cache_key = key
+        self._cache_config = copy.deepcopy(validated)
+        return validated
 
     def _write_locked(self, config: dict[str, Any], previous: dict[str, Any]) -> None:
         try:

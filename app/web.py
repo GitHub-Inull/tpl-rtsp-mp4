@@ -1663,21 +1663,22 @@ def _health_payload() -> dict[str, Any]:
     """
     now = now_ms()
     database_ok = False
-    try:
-        database_ok = db.ping()
-    except Exception:
-        LOGGER.exception("health database ping failed")
     latest_end: int | None = None
     pending_events = 0
     pending_exports = 0
-    if database_ok:
-        try:
-            pending_events = db.count_pending_events()
-            pending_exports = db.count_pending_exports()
-            latest_end = db.latest_segment_end(settings.camera_id)
-        except Exception:
-            LOGGER.exception("health database query failed")
-            database_ok = False
+    try:
+        # Ping remains a public diagnostic seam used by health tests and
+        # operational probes; health_summary then avoids three extra opens.
+        database_ok = bool(db.ping())
+        if database_ok:
+            health = db.health_summary(settings.camera_id)
+            pending_events = int(health.get("pending_events") or 0)
+            pending_exports = int(health.get("pending_exports") or 0)
+            raw_latest = health.get("latest_segment_end")
+            latest_end = int(raw_latest) if raw_latest is not None else None
+    except Exception:
+        LOGGER.exception("health database query failed")
+        database_ok = False
     indexer_fields = indexer.health_fields(now)
     worker_fields = worker.health_fields(now)
     retention_fields = retention.health_fields()

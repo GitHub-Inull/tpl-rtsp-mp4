@@ -86,6 +86,8 @@ const state = {
   yoloPreviewFrameId: null,
   yoloPreviewNextFrameId: null,
   yoloPreviewNextStale: false,
+  yoloPreviewSignature: null,
+  yoloPreviewNextSignature: null,
   yoloPendingId: null,
   yoloLoadedPendingId: null,
   yoloPendingPreviewLoading: null,
@@ -2952,10 +2954,31 @@ async function refreshYoloPreview() {
     const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (type !== 'image/jpeg') throw new Error('预览返回了非 JPEG 内容');
     const frameHeader = (response.headers.get('x-yolo-frame-id') || '').trim();
+    state.yoloPreviewNextSignature = [
+      variant,
+      frameHeader,
+      response.headers.get('x-yolo-calibration-version') || '',
+      response.headers.get('x-yolo-frame-stale') || '',
+      response.headers.get('x-yolo-preview-variant') || '',
+      response.headers.get('etag') || '',
+    ].join('|');
     state.yoloPreviewNextFrameId =
       variant === 'current' && yoloFrameIdValid(frameHeader) ? frameHeader : null;
     state.yoloPreviewNextStale =
       variant === 'current' && response.headers.get('x-yolo-frame-stale') === '1';
+    // Keep the last decoded image for ordinary current previews when only a
+    // timer tick changed.  The id/cache headers make the decision stable and
+    // avoid downloading + decoding the identical JPEG every five seconds.
+    if (
+      variant === 'current' &&
+      !state.yoloPreviewNextStale &&
+      state.yoloPreviewSignature &&
+      state.yoloPreviewSignature === state.yoloPreviewNextSignature &&
+      state.yoloPreviewUrl
+    ) {
+      state.yoloPreviewLoading = false;
+      return;
+    }
     const blob = await response.blob();
     if (requestId !== state.yoloPreviewRequestId) return;
     if (yoloLeaseInFlight()) return;
@@ -2972,6 +2995,11 @@ async function refreshYoloPreview() {
     const nextUrl = URL.createObjectURL(blob);
     const previousUrl = state.yoloPreviewUrl;
     state.yoloPreviewUrl = nextUrl;
+    if (variant === 'current') {
+      state.yoloPreviewSignature = state.yoloPreviewNextSignature;
+    } else {
+      state.yoloPreviewSignature = null;
+    }
     const image = $('yolo-preview');
     image.dataset.loadToken = String(requestId);
     image.src = nextUrl;

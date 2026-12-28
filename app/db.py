@@ -196,7 +196,11 @@ class Database:
 
     def connect(self, busy_timeout_ms: int = 30_000) -> sqlite3.Connection:
         timeout_ms = max(1, int(busy_timeout_ms))
-        conn = sqlite3.connect(self.path, timeout=timeout_ms / 1000)
+        conn = sqlite3.connect(
+            self.path,
+            timeout=timeout_ms / 1000,
+            cached_statements=64,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
         conn.execute("PRAGMA synchronous = NORMAL")
@@ -236,6 +240,38 @@ class Database:
         try:
             row = conn.execute("SELECT 1").fetchone()
             return bool(row)
+        finally:
+            conn.close()
+
+    def health_summary(self, camera_id: str) -> dict[str, Any]:
+        """One-connection health snapshot used by the 5 s browser/Docker polls.
+
+        Keeping these four read-only queries on one connection avoids four
+        sqlite open/PRAGMA cycles per health request while preserving the
+        exact database/ok semantics of the previous separate calls.
+        """
+        conn = self.connect()
+        try:
+            conn.execute("SELECT 1").fetchone()
+            pending_events_row = conn.execute(
+                "SELECT COUNT(*) AS n FROM events "
+                "WHERE clip_status = 'pending' OR thumbnail_status = 'pending'"
+            ).fetchone()
+            pending_exports_row = conn.execute(
+                "SELECT COUNT(*) AS n FROM export_jobs "
+                "WHERE status IN ('validating', 'queued', 'running')"
+            ).fetchone()
+            latest = conn.execute(
+                "SELECT MAX(end_ms) AS end_ms FROM segments "
+                "WHERE camera_id = ? AND status = 'available'",
+                (camera_id,),
+            ).fetchone()
+            latest_end = latest["end_ms"] if latest else None
+            return {
+                "pending_events": int(pending_events_row["n"]) if pending_events_row else 0,
+                "pending_exports": int(pending_exports_row["n"]) if pending_exports_row else 0,
+                "latest_segment_end": int(latest_end) if latest_end is not None else None,
+            }
         finally:
             conn.close()
 
