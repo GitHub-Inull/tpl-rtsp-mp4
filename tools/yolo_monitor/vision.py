@@ -43,16 +43,16 @@ ALLOWED_PROPOSAL_FIELDS = frozenset(
     }
 )
 EVENT_CAPTION_PROMPT = (
-    "You are describing a frame from a fixed-camera bed monitoring system. "
-    "In one concise sentence, describe what the person is doing and whether "
-    "any other people are visible. Do not identify anyone and do not guess "
-    "facts that are not visible. Reply with plain text only."
+    "你正在描述固定摄像头监控系统的一张画面。"
+    "请用中文写一句简洁的话，描述人物正在做什么，以及画面中是否出现其他人。"
+    "不要识别人物身份，不要猜测画面中看不到的事实。"
+    "只回复纯中文文本。"
 )
 CLIP_CAPTION_PROMPT = (
-    "You are describing one sampled frame from a short fixed-camera monitoring "
-    "clip. In one concise sentence, describe the visible activity and people. "
-    "Do not identify anyone and do not guess facts that are not visible. "
-    "Reply with plain text only."
+    "你正在描述固定摄像头监控片段中的一个采样画面。"
+    "请用中文写一句简洁的话，描述可见的活动和人物。"
+    "不要识别人物身份，不要猜测画面中看不到的事实。"
+    "只回复纯中文文本。"
 )
 
 
