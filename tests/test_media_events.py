@@ -51,6 +51,15 @@ def test_audio_must_not_mask_missing_event_video(camera):
     assert not camera.output.exists()
 
 
+def test_event_clip_copy_mode_start_preroll_maps_actual_start(camera, manifests):
+    """Playback clips use stream-copy and report the keyframe preroll start."""
+    camera.add(0, 4)  # keyframes at 0, 1000, 2000, 3000 ms
+    actual_start, actual_end = camera.clip(1500, 3500, exact=False)
+    assert actual_start == 1000
+    assert actual_end == 3500
+    assert manifests and "duration 4.000" in manifests[0]
+
+
 @pytest.mark.parametrize('failures', [0, 1, 2])
 def test_thumbnail_mjpeg_range_fallback(camera, monkeypatch, tmp_path, failures):
     camera.add(0)

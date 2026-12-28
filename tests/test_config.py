@@ -13,7 +13,8 @@ def test_defaults(backend_env):
     assert (s.record_audio_mode, s.record_audio_bitrate) == ("auto", "64k")
     assert (s.segment_boundary_snap_ms, s.range_gap_tolerance_ms) == (100, 500)
     assert s.clip_timeout_seconds == 1800
-    assert s.event_clip_enabled and s.event_clip_transcode
+    assert s.event_clip_enabled and s.event_clip_mode == "copy"
+    assert not s.event_clip_transcode
     assert (s.event_retry_base_seconds, s.event_retry_max_seconds) == (30, 1800)
     assert (s.event_max_retries, s.event_max_wait_seconds, s.event_missing_confirmations) == (20, 7200, 2)
     assert (s.index_recent_days, s.index_full_scan_interval_seconds) == (2, 21600)

@@ -89,6 +89,16 @@ def test_yolo_frontend_uses_authenticated_proxy_endpoints():
     assert "yolo-camera-warning" in function("yoloSetCameraWarning")
 
 
+def test_yolo_cancel_freeze_is_async_preview_but_sync_lease_expiry():
+    cancel = function("yoloCancelManualLease")
+    assert "yoloExpireLease" in cancel
+    assert "refreshYoloPreview({force:true})" in cancel
+    assert "yolo-cancel-lease" in function("init")
+    refresh = function("refreshYoloPreview")
+    assert "options={}" in refresh
+    assert "state.yoloPreviewLoading&&!options.force" in refresh
+
+
 def test_yolo_manual_ui_has_no_door_roi_and_applies_pending():
     assert "door_roi" not in INDEX_HTML
     assert "door_roi" not in APP_JS

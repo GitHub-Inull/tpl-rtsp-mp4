@@ -496,7 +496,7 @@ class MediaWorker:
                         camera_id=camera_id,
                         start_ms=clip_start,
                         end_ms=clip_end,
-                        exact=settings.event_clip_transcode,
+                        exact=settings.event_clip_mode == "exact",
                         require_gap_free=True,
                         end_tolerance_ms=end_tolerance,
                         height=settings.event_clip_height,

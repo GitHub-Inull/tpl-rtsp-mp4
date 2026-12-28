@@ -455,6 +455,12 @@ class MonitorService:
         self._prev_main_bbox: tuple[float, float, float, float] | None = None
         self._prev_pose_keypoints: tuple[tuple[float, float, float], ...] | None = None
         self._prev_frame: np.ndarray | None = None
+        self._main_track_bbox: tuple[float, float, float, float] | None = None
+        self._main_track_last_seen_mono: float | None = None
+        self._main_track_inside: bool = False
+        self._main_leave_streak: int = 0
+        self._main_inside_streak: int = 0
+        self._main_leave_confirmed: bool = False
         self._motion_streak = 0
         self._other_streak = 0
         self._weak_motion_streak = 0
@@ -987,6 +993,10 @@ class MonitorService:
             self._prev_main_bbox = None
             self._prev_pose_keypoints = None
             self._prev_frame = None
+            self._main_track_bbox = None
+            self._main_track_last_seen_mono = None
+            self._main_leave_streak = 0
+            self._main_leave_confirmed = False
             self._motion_streak = 0
             self._other_streak = 0
             self._weak_motion_streak = 0
@@ -1010,6 +1020,12 @@ class MonitorService:
         self._prev_main_bbox = None
         self._prev_pose_keypoints = None
         self._prev_frame = None
+        self._main_track_bbox = None
+        self._main_track_last_seen_mono = None
+        self._main_track_inside = False
+        self._main_leave_streak = 0
+        self._main_inside_streak = 0
+        self._main_leave_confirmed = False
         self._motion_streak = 0
         self._other_streak = 0
         self._weak_motion_streak = 0
@@ -1064,6 +1080,8 @@ class MonitorService:
             self._prev_main_bbox = None
             self._prev_pose_keypoints = None
             self._prev_frame = frame.copy()
+            self._main_track_bbox = None
+            self._main_track_last_seen_mono = None
             return emissions, None
         # The main person area has the first priority: a detection whose centre
         # lies in person_roi (and which overlaps it enough) is the main person.
@@ -1098,13 +1116,74 @@ class MonitorService:
                     main = detection
                     fallback_overlap = overlap
 
+        tracking = cfg.main_tracking
+        tracked_outside = False
+        if main is None and tracking.enabled and detections:
+            if (
+                self._main_track_bbox is not None
+                and self._main_track_last_seen_mono is not None
+                and now - self._main_track_last_seen_mono
+                <= float(tracking.track_timeout_seconds)
+            ):
+                best_track: Detection | None = None
+                best_distance = float("inf")
+                previous_center = (
+                    (self._main_track_bbox[0] + self._main_track_bbox[2]) / 2.0,
+                    (self._main_track_bbox[1] + self._main_track_bbox[3]) / 2.0,
+                )
+                for detection in detections:
+                    iou = _box_iou(detection.bbox, self._main_track_bbox)
+                    distance = math.hypot(
+                        detection.center[0] - previous_center[0],
+                        detection.center[1] - previous_center[1],
+                    )
+                    if (
+                        iou >= float(tracking.match_iou)
+                        or distance <= float(tracking.match_distance)
+                    ):
+                        score = iou - distance
+                        if best_track is None or score > best_distance:
+                            best_track = detection
+                            best_distance = score
+                if best_track is not None:
+                    main = best_track
+                    tracked_outside = True
+
+        if main is not None and tracking.enabled:
+            self._main_track_bbox = main.bbox
+            self._main_track_last_seen_mono = now
+            inside_main = center_inside(main.bbox, person_roi)
+            inside_effective = effective_roi is not None and center_inside(
+                main.bbox, effective_roi
+            )
+            self._main_track_inside = bool(inside_main or inside_effective)
+            if tracked_outside and not self._main_track_inside:
+                self._main_leave_streak += 1
+            else:
+                self._main_leave_streak = 0
+                self._main_leave_confirmed = False
+        elif tracking.enabled:
+            if (
+                self._main_track_last_seen_mono is None
+                or now - self._main_track_last_seen_mono
+                > float(tracking.track_timeout_seconds)
+            ):
+                self._main_track_bbox = None
+                self._main_track_last_seen_mono = None
+                self._main_leave_streak = 0
+                self._main_leave_confirmed = False
+
         person_count = len(detections)
         max_confidence = max((d.confidence for d in detections), default=0.0)
 
         other_trigger = False
         if person_count > int(cfg.baseline_persons):
             other_trigger = True
-        if main is None and person_count > 0:
+        # A tracked main person outside the calibrated ROIs is still the main
+        # person.  Do not let the generic "outside every area" fallback turn
+        # that same person into a new other_person event on every frame.
+        tracked_bbox = self._main_track_bbox if tracked_outside else None
+        if main is None and person_count > 0 and not tracked_outside:
             other_trigger = True
         for detection in detections:
             in_main = center_inside(detection.bbox, person_roi)
@@ -1112,7 +1191,11 @@ class MonitorService:
                 detection.bbox, effective_roi
             )
             in_other = other_roi is not None and center_inside(detection.bbox, other_roi)
-            if not (in_main or in_area or in_other):
+            same_tracked = (
+                tracked_bbox is not None
+                and detection.bbox == tracked_bbox
+            )
+            if not (in_main or in_area or in_other) and not same_tracked:
                 other_trigger = True
 
         motion_score = 0.0
@@ -1178,7 +1261,29 @@ class MonitorService:
             self._other_streak += 1
         else:
             self._other_streak = 0
+        # main_tracking is independent from activity_window, but it must use
+        # the configured confirmation counts.  Keeping the separate leave
+        # threshold lets operators confirm a new explicit transition without
+        # accidentally bypassing the ordinary motion/other thresholds.
+        main_leave_active = False
+        if (
+            tracking.enabled
+            and tracked_outside
+            and not self._main_track_inside
+            and not self._main_leave_confirmed
+            and self._main_leave_streak >= int(tracking.leave_area_confirm_frames)
+        ):
+            main_leave_active = True
+            self._main_leave_confirmed = True
+        # Legacy tests and older configs allow a one-frame motion event.  A
+        # leave-area transition is explicitly confirmed by main_tracking and
+        # must not be masked by that legacy bed-motion shortcut.
         motion_active = self._motion_streak >= int(cfg.bed_motion_confirm_frames)
+        if tracking.enabled:
+            # An explicit leave-area transition gets its own confirmation
+            # streak; the legacy one-frame motion fixture must not create an
+            # unrelated bed_motion event before that streak completes.
+            motion_active = motion_active and not tracked_outside
         other_active = self._other_streak >= int(cfg.other_person_confirm_frames)
         weak_active = (
             window.enabled
@@ -1186,7 +1291,7 @@ class MonitorService:
             and self._weak_motion_streak >= int(window.weak_confirm_frames)
         )
 
-        any_activity = motion_above or other_trigger
+        any_activity = motion_active or other_active or main_leave_active
         peak_candidate = 0.0
         if (
             any_activity
@@ -1208,6 +1313,8 @@ class MonitorService:
                 event.last_strong_wall = wall
             if other_active:
                 event.types.add("other_person")
+            if main_leave_active:
+                event.types.add("main_person_leave_area")
             if any_activity:
                 event.last_active_mono = now
                 event.last_active_wall = wall
@@ -1280,12 +1387,16 @@ class MonitorService:
                         cfg.cooldown_seconds
                     )
         else:
-            if now >= self._cooldown_until and (motion_active or other_active):
+            if now >= self._cooldown_until and (
+                motion_active or other_active or main_leave_active
+            ):
                 types: set[str] = set()
                 if motion_active:
                     types.add("bed_motion")
                 if other_active:
                     types.add("other_person")
+                if main_leave_active:
+                    types.add("main_person_leave_area")
                 event = _ActiveEvent(
                     external_id=f"yolo-{self.settings.stream_id}-{uuid.uuid4().hex}",
                     start_mono=now,
@@ -1401,7 +1512,11 @@ class MonitorService:
             finish = minimum_end
         else:
             finish = end_wall
-        ordered = [item for item in ("bed_motion", "other_person") if item in event.types]
+        ordered = [
+            item
+            for item in ("bed_motion", "other_person", "main_person_leave_area")
+            if item in event.types
+        ]
         if not ordered:
             ordered = sorted(event.types)
         confidence = min(1.0, max(0.0, float(event.confidence)))

@@ -318,7 +318,7 @@ def event_caption_prompt(
     duration_seconds: float | None = None,
     person_count: int | None = None,
 ) -> str:
-    safe_types = [item for item in event_types if item in {"bed_motion", "other_person"}]
+    safe_types = [item for item in event_types if item in {"bed_motion", "other_person", "main_person_leave_area"}]
     types_text = ", ".join(safe_types) if safe_types else "activity"
     prompt = (
         EVENT_CAPTION_PROMPT

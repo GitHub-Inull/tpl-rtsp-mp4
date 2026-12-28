@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 _AUDIO_MODES = {"auto", "copy", "aac", "none"}
+_EVENT_CLIP_MODES = {"copy", "exact"}
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -129,6 +130,7 @@ class Settings:
 
     event_clip_enabled: bool
     event_clip_transcode: bool
+    event_clip_mode: str
     event_clip_height: int
     event_clip_preset: str
     event_clip_crf: int
@@ -269,7 +271,8 @@ def load_settings() -> Settings:
         hls_wait_seconds=max(5, _env_int("HLS_WAIT_SECONDS", 45)),
         hls_transcode_wait_seconds=max(5, _env_int("HLS_TRANSCODE_WAIT_SECONDS", 180)),
         event_clip_enabled=_env_bool("EVENT_CLIP_ENABLED", True),
-        event_clip_transcode=_env_bool("EVENT_CLIP_TRANSCODE", True),
+        event_clip_transcode=_env_bool("EVENT_CLIP_TRANSCODE", False),
+        event_clip_mode=_env_choice("EVENT_CLIP_MODE", "copy", _EVENT_CLIP_MODES),
         event_clip_height=max(144, _env_int("EVENT_CLIP_HEIGHT", 720)),
         event_clip_preset=os.getenv("EVENT_CLIP_PRESET", "veryfast"),
         event_clip_crf=_env_int("EVENT_CLIP_CRF", 23),

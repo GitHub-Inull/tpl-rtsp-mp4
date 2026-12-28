@@ -63,6 +63,12 @@ events:
     cooldown_seconds: 5.0                # episode 结束后再次开始的冷却
     max_duration_seconds: 300.0          # episode 硬上限
     min_event_duration_ms: 1000          # episode 最小正时长（毫秒）
+  main_tracking:                       # 主人物跨 ROI 的短时身份保持；false 回退旧行为
+    enabled: false
+    match_iou: 0.25                    # 当前 bbox 与上一主人物 bbox 的最小 IoU
+    match_distance: 0.15               # 当前中心与上一主人物中心的最大归一化距离
+    track_timeout_seconds: 5.0         # 丢失主人物后保留身份的时限
+    leave_area_confirm_frames: 2       # 离开 person/effective area 的连续确认帧数
   max_thumbnail_bytes: 2097152          # 峰值 JPEG 上限（NAS 缩略图限制 2 MiB）
   event_queue_maxsize: 32               # 有界事件队列容量
   shutdown_flush_seconds: 5.0           # 停止时等待事件 worker 结算的时限

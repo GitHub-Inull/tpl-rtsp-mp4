@@ -69,6 +69,24 @@ class ActivityWindowSettings:
 
 
 @dataclass(frozen=True)
+class MainTrackingSettings:
+    """Short-lived identity matching for the calibrated main person.
+
+    The detector has no cross-frame track ID.  Keeping the last main bbox and
+    matching the next ROI-missed person against it prevents a main person who
+    stands up and crosses an ROI boundary from being re-labelled as somebody
+    else.  The event is explicit (main_person_leave_area), not inferred from
+    caption text.
+    """
+
+    enabled: bool = False
+    match_iou: float = 0.25
+    match_distance: float = 0.15
+    track_timeout_seconds: float = 5.0
+    leave_area_confirm_frames: int = 2
+
+
+@dataclass(frozen=True)
 class EventSettings:
     bed_motion_confirm_frames: int = 2
     other_person_confirm_frames: int = 1
@@ -85,6 +103,7 @@ class EventSettings:
     max_duration_seconds: float = 120.0
     min_event_duration_ms: int = 1
     activity_window: ActivityWindowSettings = field(default_factory=ActivityWindowSettings)
+    main_tracking: MainTrackingSettings = field(default_factory=MainTrackingSettings)
     max_thumbnail_bytes: int = 2 * 1024 * 1024
     event_queue_maxsize: int = 32
     shutdown_flush_seconds: float = 5.0
@@ -164,6 +183,7 @@ MODEL_KEYS = {
 CAMERA_KEYS = {name for name in CameraSettings.__dataclass_fields__}
 EVENT_KEYS = {name for name in EventSettings.__dataclass_fields__}
 ACTIVITY_WINDOW_KEYS = {name for name in ActivityWindowSettings.__dataclass_fields__}
+MAIN_TRACKING_KEYS = {name for name in MainTrackingSettings.__dataclass_fields__}
 NAS_KEYS = {name for name in NasSettings.__dataclass_fields__}
 VISION_KEYS = {name for name in VisionSettings.__dataclass_fields__}
 ROI_LIMIT_KEYS = {name for name in YoloRoiLimits.__dataclass_fields__}
@@ -487,6 +507,40 @@ def _build_activity_window(raw: Mapping[str, Any]) -> ActivityWindowSettings:
     return ActivityWindowSettings(**values)
 
 
+def _build_main_tracking(raw: Mapping[str, Any]) -> MainTrackingSettings:
+    defaults = MainTrackingSettings()
+    get = lambda name: raw.get(name, getattr(defaults, name))  # noqa: E731
+    return MainTrackingSettings(
+        enabled=_strict_bool(
+            get("enabled"), "events.main_tracking.enabled"
+        ),
+        match_iou=_number(
+            get("match_iou"),
+            "events.main_tracking.match_iou",
+            minimum=0.0,
+            maximum=1.0,
+        ),
+        match_distance=_number(
+            get("match_distance"),
+            "events.main_tracking.match_distance",
+            minimum=0.0,
+            maximum=2.0,
+        ),
+        track_timeout_seconds=_number(
+            get("track_timeout_seconds"),
+            "events.main_tracking.track_timeout_seconds",
+            minimum=0.0,
+            maximum=3600.0,
+        ),
+        leave_area_confirm_frames=_integer(
+            get("leave_area_confirm_frames"),
+            "events.main_tracking.leave_area_confirm_frames",
+            minimum=1,
+            maximum=100,
+        ),
+    )
+
+
 def _build_events(raw: Mapping[str, Any]) -> EventSettings:
     defaults = EventSettings()
     get = lambda name: raw.get(name, getattr(defaults, name))  # noqa: E731
@@ -498,6 +552,14 @@ def _build_events(raw: Mapping[str, Any]) -> EventSettings:
     activity_unknown = set(activity_raw) - ACTIVITY_WINDOW_KEYS
     if activity_unknown:
         raise ConfigError("events.activity_window contains unknown keys")
+    main_tracking_raw = raw.get("main_tracking", {})
+    if main_tracking_raw is None:
+        main_tracking_raw = {}
+    if not isinstance(main_tracking_raw, dict):
+        raise ConfigError("events.main_tracking must be a mapping")
+    main_tracking_unknown = set(main_tracking_raw) - MAIN_TRACKING_KEYS
+    if main_tracking_unknown:
+        raise ConfigError("events.main_tracking contains unknown keys")
     events = EventSettings(
         bed_motion_confirm_frames=_integer(
             get("bed_motion_confirm_frames"),
@@ -583,6 +645,7 @@ def _build_events(raw: Mapping[str, Any]) -> EventSettings:
             maximum=60_000,
         ),
         activity_window=_build_activity_window(activity_raw),
+        main_tracking=_build_main_tracking(main_tracking_raw),
         max_thumbnail_bytes=_integer(
             get("max_thumbnail_bytes"),
             "events.max_thumbnail_bytes",
@@ -847,6 +910,7 @@ __all__ = [
     "CameraSettings",
     "ConfigError",
     "ActivityWindowSettings",
+    "MainTrackingSettings",
     "EventSettings",
     "ModelSettings",
     "NasSettings",

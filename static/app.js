@@ -20,6 +20,7 @@ const CAPTION_MAX_CHARS = 4000;
 const EVENT_TYPE_LABELS = {
   bed_motion: '床上活动',
   other_person: '其他人进入',
+  main_person_leave_area: '主人物离开区域',
 };
 
 const state = {
@@ -2465,6 +2466,21 @@ function yoloExpireLease(message) {
   if (message) yoloSetManualError(message);
 }
 
+function yoloCancelManualLease() {
+  // Cancelling must complete synchronously in the UI.  Preview restoration is
+  // deliberately started as a separate, pre-empting request: the button used
+  // to appear frozen when an older JPEG request was still in flight and the
+  // 5 s poll silently returned on yoloPreviewLoading.
+  if (state.yoloManualLease) {
+    yoloExpireLease('已取消当前标定帧租约；请重新抓取。');
+  }
+  if (state.yoloPreviewVariant === 'pending') {
+    yoloReloadPreview('载入当前预览…');
+  } else if (state.activeTab === 'yolo') {
+    refreshYoloPreview({ force: true });
+  }
+}
+
 function yoloLeaseTimer(lease) {
   yoloClearLeaseTimer();
   const delay = Math.max(0, lease.expiresAt - Date.now());
@@ -2913,16 +2929,18 @@ function yoloLeaseInFlight() {
   );
 }
 
-async function refreshYoloPreview() {
+async function refreshYoloPreview(options = {}) {
   if (!state.yoloConfigured || !state.yoloReachable) return;
   if (yoloLeaseInFlight()) {
     // Polling must never replace a frozen frame while it is loading or while
     // the operator is drawing on it.
     return;
   }
-  if (state.yoloPreviewLoading) return;
+  if (state.yoloPreviewLoading && !options.force) return;
   state.yoloPreviewLoading = true;
   const requestId = ++state.yoloPreviewRequestId;
+  const loadingMessage = options.force ? '正在恢复实时预览…' : null;
+  if (loadingMessage) yoloShowPreviewMessage(loadingMessage);
   const variant = state.yoloPreviewVariant;
   const pendingProposalId = variant === 'pending' ? yoloProposalId(yoloPending()) : null;
   const pendingSeq = variant === 'pending' ? yoloPendingSeqValue() : null;
@@ -4014,14 +4032,7 @@ function init() {
   $('yolo-reject').addEventListener('click', yoloRejectProposal);
   $('yolo-load-current').addEventListener('click', yoloLoadCurrentDraft);
   $('yolo-clear-roi').addEventListener('click', yoloClearSelectedRoi);
-  $('yolo-cancel-lease').addEventListener('click', () => {
-    if (state.yoloManualLease) yoloExpireLease('已取消当前标定帧租约；请重新抓取。');
-    if (state.yoloPreviewVariant === 'pending') {
-      yoloReloadPreview('载入当前预览…');
-    } else if (state.activeTab === 'yolo') {
-      refreshYoloPreview();
-    }
-  });
+  $('yolo-cancel-lease').addEventListener('click', yoloCancelManualLease);
   $('yolo-auto-toggle').addEventListener('change', yoloToggleAuto);
   $('yolo-preview-pending').addEventListener('change', () => {
     if (yoloLeaseInFlight()) {

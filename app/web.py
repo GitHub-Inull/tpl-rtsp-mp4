@@ -219,7 +219,9 @@ class EventIn(BaseModel):
     end: Any
     caption: str | None = None
     caption_json: Any = None
-    event_types: list[Literal["bed_motion", "other_person"]] | None = None
+    event_types: list[
+        Literal["bed_motion", "other_person", "main_person_leave_area"]
+    ] | None = None
     model: str | None = None
     prompt_version: str | None = None
     person_count: int | None = None
@@ -809,7 +811,8 @@ def _event_payload(row: dict) -> dict:
         try:
             parsed_types = json.loads(row["event_types"])
             if isinstance(parsed_types, list) and all(
-                isinstance(item, str) and item in {"bed_motion", "other_person"}
+                isinstance(item, str)
+                and item in {"bed_motion", "other_person", "main_person_leave_area"}
                 for item in parsed_types
             ):
                 event_types = parsed_types

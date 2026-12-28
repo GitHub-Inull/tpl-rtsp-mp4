@@ -259,12 +259,12 @@ def test_scheduler_alternates_and_persists_actual_export_times(media_worker, mon
         assert (row["actual_start_ms"], row["actual_end_ms"]) == (2300, 6100)
 
 
-@pytest.mark.parametrize("transcode", [True, False], ids=["transcode", "stream-copy"])
+@pytest.mark.parametrize("mode", ["exact", "copy"], ids=["transcode", "stream-copy"])
 @pytest.mark.parametrize("layout", ["tail", "head", "middle"])
-def test_event_never_ready_when_source_has_any_gap(media_worker, monkeypatch, transcode, layout):
+def test_event_never_ready_when_source_has_any_gap(media_worker, monkeypatch, mode, layout):
     """Review R3: event completeness is independent of the encoding mode."""
     w = media_worker
-    w.settings = replace(w.settings, event_clip_transcode=transcode)
+    w.settings = replace(w.settings, event_clip_mode=mode)
     if layout == "tail":
         segment(w.db, w.settings, "a", 8000, 12000)
         event(w.db, "e", 10000, 12200)
@@ -283,6 +283,29 @@ def test_event_never_ready_when_source_has_any_gap(media_worker, monkeypatch, tr
     row = w.db.get_event("e")
     assert row["clip_status"] != "ready" and row["clip_path"] is None
     assert not calls
+
+
+def test_event_clip_mode_controls_exact_transcode(media_worker, monkeypatch):
+    """Playback clips default to stream-copy; exact is an explicit mode."""
+    w = media_worker
+    segment(w.db, w.settings, "a", 1000, 6000)
+    event(w.db, "e", 2000, 4000)
+    seen = []
+
+    def clip(*args, **kwargs):
+        seen.append(kwargs["exact"])
+        return encode(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "run_clip", clip)
+    w.settings = replace(w.settings, event_clip_mode="copy")
+    assert w._process_one_event()
+    assert seen == [False]
+
+    monkeypatch.setattr(worker, "run_clip", clip)
+    event(w.db, "e2", 2000, 4000)
+    w.settings = replace(w.settings, event_clip_mode="exact")
+    assert w._process_one_event()
+    assert seen[-1] is True
 
 
 def test_unparseable_clip_times_are_not_backfilled(media_worker, monkeypatch):
