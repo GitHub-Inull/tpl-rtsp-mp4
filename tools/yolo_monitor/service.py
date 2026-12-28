@@ -1180,11 +1180,11 @@ class MonitorService:
             self._other_streak = 0
         motion_active = self._motion_streak >= int(cfg.bed_motion_confirm_frames)
         other_active = self._other_streak >= int(cfg.other_person_confirm_frames)
-            weak_active = (
-                window.enabled
-                and motion_score >= float(window.weak_motion_threshold)
-                and self._weak_motion_streak >= int(window.weak_confirm_frames)
-            )
+        weak_active = (
+            window.enabled
+            and motion_score >= float(window.weak_motion_threshold)
+            and self._weak_motion_streak >= int(window.weak_confirm_frames)
+        )
 
         any_activity = motion_above or other_trigger
         peak_candidate = 0.0
