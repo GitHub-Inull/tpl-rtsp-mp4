@@ -54,7 +54,15 @@ events:
   end_grace_seconds: 2.0                # 无活动后多久结束事件
   cooldown_seconds: 30.0                # 事件冷却/自动重标触发冷却
   max_duration_seconds: 120.0           # 单个事件最大时长
-  min_event_duration_ms: 1              # 单帧/同秒事件的最小正时长（毫秒）
+  min_event_duration_ms: 1                # 单帧/同秒事件的最小正时长（毫秒）
+  activity_window:                       # enabled=true 时按 episode 聚合；false 回退旧行为
+    enabled: true
+    weak_motion_threshold: 0.35          # 弱动作阈值；只延长已有 episode，不单独开事件
+    weak_confirm_frames: 2               # 弱动作连续确认帧数
+    end_grace_seconds: 5.0               # 弱动作消失后等待多久结束 episode
+    cooldown_seconds: 5.0                # episode 结束后再次开始的冷却
+    max_duration_seconds: 300.0          # episode 硬上限
+    min_event_duration_ms: 1000          # episode 最小正时长（毫秒）
   max_thumbnail_bytes: 2097152          # 峰值 JPEG 上限（NAS 缩略图限制 2 MiB）
   event_queue_maxsize: 32               # 有界事件队列容量
   shutdown_flush_seconds: 5.0           # 停止时等待事件 worker 结算的时限

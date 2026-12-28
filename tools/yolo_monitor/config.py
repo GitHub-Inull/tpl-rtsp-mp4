@@ -51,6 +51,24 @@ class CameraSettings:
 
 
 @dataclass(frozen=True)
+class ActivityWindowSettings:
+    """Episode hysteresis settings that aggregate one person's action window.
+
+    ``weak`` only extends an episode already started by strong motion or an
+    other-person trigger; it never starts a standalone event.  Legacy fields on
+    EventSettings remain the fallback when ``enabled`` is explicitly disabled.
+    """
+
+    enabled: bool = True
+    weak_motion_threshold: float = 0.35
+    weak_confirm_frames: int = 2
+    end_grace_seconds: float = 5.0
+    cooldown_seconds: float = 5.0
+    max_duration_seconds: float = 300.0
+    min_event_duration_ms: int = 1000
+
+
+@dataclass(frozen=True)
 class EventSettings:
     bed_motion_confirm_frames: int = 2
     other_person_confirm_frames: int = 1
@@ -66,6 +84,7 @@ class EventSettings:
     cooldown_seconds: float = 30.0
     max_duration_seconds: float = 120.0
     min_event_duration_ms: int = 1
+    activity_window: ActivityWindowSettings = field(default_factory=ActivityWindowSettings)
     max_thumbnail_bytes: int = 2 * 1024 * 1024
     event_queue_maxsize: int = 32
     shutdown_flush_seconds: float = 5.0
@@ -144,6 +163,7 @@ MODEL_KEYS = {
 }
 CAMERA_KEYS = {name for name in CameraSettings.__dataclass_fields__}
 EVENT_KEYS = {name for name in EventSettings.__dataclass_fields__}
+ACTIVITY_WINDOW_KEYS = {name for name in ActivityWindowSettings.__dataclass_fields__}
 NAS_KEYS = {name for name in NasSettings.__dataclass_fields__}
 VISION_KEYS = {name for name in VisionSettings.__dataclass_fields__}
 ROI_LIMIT_KEYS = {name for name in YoloRoiLimits.__dataclass_fields__}
@@ -420,9 +440,64 @@ def _build_camera(raw: Mapping[str, Any]) -> CameraSettings:
     )
 
 
+def _build_activity_window(raw: Mapping[str, Any]) -> ActivityWindowSettings:
+    defaults = ActivityWindowSettings()
+    get = lambda name: raw.get(name, getattr(defaults, name))  # noqa: E731
+    values = {
+        "enabled": _strict_bool(get("enabled"), "events.activity_window.enabled"),
+        "weak_motion_threshold": _number(
+            get("weak_motion_threshold"),
+            "events.activity_window.weak_motion_threshold",
+            minimum=0.0,
+            maximum=1.0,
+            minimum_exclusive=True,
+        ),
+        "weak_confirm_frames": _integer(
+            get("weak_confirm_frames"),
+            "events.activity_window.weak_confirm_frames",
+            minimum=1,
+            maximum=100,
+        ),
+        "end_grace_seconds": _number(
+            get("end_grace_seconds"),
+            "events.activity_window.end_grace_seconds",
+            minimum=0.0,
+            maximum=3600.0,
+        ),
+        "cooldown_seconds": _number(
+            get("cooldown_seconds"),
+            "events.activity_window.cooldown_seconds",
+            minimum=0.0,
+            maximum=86_400.0,
+        ),
+        "max_duration_seconds": _number(
+            get("max_duration_seconds"),
+            "events.activity_window.max_duration_seconds",
+            minimum=0.0,
+            maximum=86_400.0,
+            minimum_exclusive=True,
+        ),
+        "min_event_duration_ms": _integer(
+            get("min_event_duration_ms"),
+            "events.activity_window.min_event_duration_ms",
+            minimum=1,
+            maximum=60_000,
+        ),
+    }
+    return ActivityWindowSettings(**values)
+
+
 def _build_events(raw: Mapping[str, Any]) -> EventSettings:
     defaults = EventSettings()
     get = lambda name: raw.get(name, getattr(defaults, name))  # noqa: E731
+    activity_raw = raw.get("activity_window", {})
+    if activity_raw is None:
+        activity_raw = {}
+    if not isinstance(activity_raw, dict):
+        raise ConfigError("events.activity_window must be a mapping")
+    activity_unknown = set(activity_raw) - ACTIVITY_WINDOW_KEYS
+    if activity_unknown:
+        raise ConfigError("events.activity_window contains unknown keys")
     events = EventSettings(
         bed_motion_confirm_frames=_integer(
             get("bed_motion_confirm_frames"),
@@ -507,6 +582,7 @@ def _build_events(raw: Mapping[str, Any]) -> EventSettings:
             minimum=1,
             maximum=60_000,
         ),
+        activity_window=_build_activity_window(activity_raw),
         max_thumbnail_bytes=_integer(
             get("max_thumbnail_bytes"),
             "events.max_thumbnail_bytes",
@@ -770,6 +846,7 @@ def redact_source(source: Any) -> str:
 __all__ = [
     "CameraSettings",
     "ConfigError",
+    "ActivityWindowSettings",
     "EventSettings",
     "ModelSettings",
     "NasSettings",

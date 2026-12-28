@@ -103,7 +103,12 @@ def test_pose_motion_event_posts_peak_caption_and_fields(tmp_path):
     assert payload["start"] < payload["end"]
     assert payload["caption"] == "a person is moving on the bed"
     assert payload["caption_json"]["model"] == settings.vision.model
-    assert payload["caption_json"]["prompt_version"] == "yolo-caption-v1"
+    assert payload["caption_json"]["prompt_version"] == "yolo-caption-v2"
+    assert payload["caption_json"]["event_duration_ms"] >= 1
+    assert payload["caption_json"]["duration_seconds"] >= 0.001
+    assert payload["caption_json"]["timezone"] == "Asia/Shanghai"
+    assert payload["caption_json"]["event_types"] == ["bed_motion"]
+    assert payload["caption_json"]["person_count"] == 1
     thumbnail = base64.b64decode(payload["thumbnail_base64"])
     assert thumbnail[:2] == b"\xff\xd8"
     assert len(caption.calls) == 1

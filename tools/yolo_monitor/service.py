@@ -70,6 +70,7 @@ from .vision import (
     CLIP_CAPTION_PROMPT,
     ProposalParseError,
     build_proposal_prompt,
+    clip_caption_prompt,
     encode_grid_frame,
     event_caption_prompt,
     parse_proposal_response,
@@ -101,6 +102,9 @@ class _ActiveEvent:
     peak_score: float = -1.0
     person_count: int = 0
     confidence: float = 0.0
+    last_activity_wall: datetime | None = None
+    last_strong_wall: datetime | None = None
+    last_weak_wall: datetime | None = None
 
 
 @dataclass
@@ -112,6 +116,12 @@ class _EventEmission:
     person_count: int
     confidence: float
     peak_jpeg: bytes | None
+    duration_ms: int = 0
+    last_activity_wall: datetime | None = None
+    last_strong_wall: datetime | None = None
+    last_weak_wall: datetime | None = None
+    frames: int = 1
+    timezone: str = "Asia/Shanghai"
 
 
 @dataclass
@@ -447,6 +457,7 @@ class MonitorService:
         self._prev_frame: np.ndarray | None = None
         self._motion_streak = 0
         self._other_streak = 0
+        self._weak_motion_streak = 0
         self._active_event: _ActiveEvent | None = None
         self._cooldown_until = 0.0
 
@@ -534,6 +545,30 @@ class MonitorService:
     def _set_error(self, message: str) -> None:
         with self._lock:
             self._last_error = message
+
+    def _event_cooldown_seconds(self) -> float:
+        cfg = self.settings.events
+        return (
+            float(cfg.activity_window.cooldown_seconds)
+            if cfg.activity_window.enabled
+            else float(cfg.cooldown_seconds)
+        )
+
+    def _window_grace_seconds(self) -> float:
+        cfg = self.settings.events
+        return (
+            float(cfg.activity_window.end_grace_seconds)
+            if cfg.activity_window.enabled
+            else float(cfg.end_grace_seconds)
+        )
+
+    def _window_max_duration_seconds(self) -> float:
+        cfg = self.settings.events
+        return (
+            float(cfg.activity_window.max_duration_seconds)
+            if cfg.activity_window.enabled
+            else float(cfg.max_duration_seconds)
+        )
 
     def _warn_rate_limited(self, kind: str, message: str, *args: Any) -> None:
         """Keep failure logs usable without one line per camera frame."""
@@ -746,7 +781,7 @@ class MonitorService:
                 )
                 self._active_event = None
                 self._cooldown_until = active.last_active_mono + float(
-                    self.settings.events.cooldown_seconds
+                    self._event_cooldown_seconds()
                 )
         for emission in emissions:
             self._queue_emission(emission, allow_without_worker=True)
@@ -954,20 +989,20 @@ class MonitorService:
             self._prev_frame = None
             self._motion_streak = 0
             self._other_streak = 0
+            self._weak_motion_streak = 0
             active = self._active_event
+            grace = self._window_grace_seconds()
+            max_duration = self._window_max_duration_seconds()
+            cooldown = self._event_cooldown_seconds()
             if active is not None and (
-                current_mono - active.last_active_mono
-                >= float(self.settings.events.end_grace_seconds)
-                or current_mono - active.start_mono
-                >= float(self.settings.events.max_duration_seconds)
+                current_mono - active.last_active_mono >= grace
+                or current_mono - active.start_mono >= max_duration
             ):
                 emissions.append(
                     self._finalize(active, active.last_active_mono, active.last_active_wall)
                 )
                 self._active_event = None
-                self._cooldown_until = active.last_active_mono + float(
-                    self.settings.events.cooldown_seconds
-                )
+                self._cooldown_until = active.last_active_mono + cooldown
         for emission in emissions:
             self._queue_emission(emission)
 
@@ -977,6 +1012,7 @@ class MonitorService:
         self._prev_frame = None
         self._motion_streak = 0
         self._other_streak = 0
+        self._weak_motion_streak = 0
         self._shift_detector = None
         self._shift_reference_version = None
         self._camera_shifted = False
@@ -1001,7 +1037,7 @@ class MonitorService:
                     self._finalize(active, active.last_active_mono, active.last_active_wall)
                 )
                 self._cooldown_until = active.last_active_mono + float(
-                    self.settings.events.cooldown_seconds
+                    self._event_cooldown_seconds()
                 )
             return emissions, None
         current_version = int(current["version"])
@@ -1133,15 +1169,30 @@ class MonitorService:
             self._motion_streak += 1
         else:
             self._motion_streak = 0
+        window = cfg.activity_window
+        if motion_score >= float(window.weak_motion_threshold):
+            self._weak_motion_streak += 1
+        else:
+            self._weak_motion_streak = 0
         if other_trigger:
             self._other_streak += 1
         else:
             self._other_streak = 0
         motion_active = self._motion_streak >= int(cfg.bed_motion_confirm_frames)
         other_active = self._other_streak >= int(cfg.other_person_confirm_frames)
+            weak_active = (
+                window.enabled
+                and motion_score >= float(window.weak_motion_threshold)
+                and self._weak_motion_streak >= int(window.weak_confirm_frames)
+            )
+
         any_activity = motion_above or other_trigger
         peak_candidate = 0.0
-        if any_activity or self._active_event is not None:
+        if (
+            any_activity
+            or weak_active
+            or self._active_event is not None
+        ):
             peak_candidate = self._peak_score(
                 frame, motion_score, motion_above, other_trigger, detections, main
             )
@@ -1154,24 +1205,80 @@ class MonitorService:
             event.confidence = max(event.confidence, max_confidence)
             if motion_active:
                 event.types.add("bed_motion")
+                event.last_strong_wall = wall
             if other_active:
                 event.types.add("other_person")
             if any_activity:
                 event.last_active_mono = now
                 event.last_active_wall = wall
+                event.last_activity_wall = wall
                 self._update_peak_locked(event, frame, peak_candidate)
-            if now - event.start_mono >= float(cfg.max_duration_seconds):
-                event.last_active_mono = now
-                event.last_active_wall = wall
-                emissions.append(self._finalize(event, now, wall))
-                self._active_event = None
-                self._cooldown_until = now + float(cfg.cooldown_seconds)
-            elif not any_activity and now - event.last_active_mono >= float(cfg.end_grace_seconds):
-                emissions.append(
-                    self._finalize(event, event.last_active_mono, event.last_active_wall)
+            if window.enabled:
+                # A weak action keeps an existing episode alive but never
+                # creates one by itself. A short drop below the strong
+                # threshold is therefore drain, not a new event.
+                weak_active = (
+                    window.enabled
+                    and motion_score >= float(window.weak_motion_threshold)
+                    and self._weak_motion_streak >= int(window.weak_confirm_frames)
                 )
-                self._active_event = None
-                self._cooldown_until = event.last_active_mono + float(cfg.cooldown_seconds)
+                if weak_active:
+                    event.last_active_mono = now
+                    event.last_active_wall = wall
+                    event.last_activity_wall = wall
+                    event.last_weak_wall = wall
+                    if not any_activity:
+                        peak_candidate = self._peak_score(
+                            frame,
+                            motion_score,
+                            motion_above,
+                            other_trigger,
+                            detections,
+                            main,
+                        )
+                    self._update_peak_locked(event, frame, peak_candidate)
+                if now - event.start_mono >= float(window.max_duration_seconds):
+                    event.last_active_mono = now
+                    event.last_active_wall = wall
+                    event.last_activity_wall = wall
+                    emissions.append(self._finalize(event, now, wall))
+                    self._active_event = None
+                    self._cooldown_until = now + float(window.cooldown_seconds)
+                elif (
+                    not any_activity
+                    and now - event.last_active_mono
+                    >= float(window.end_grace_seconds)
+                ):
+                    emissions.append(
+                        self._finalize(
+                            event, event.last_active_mono, event.last_active_wall
+                        )
+                    )
+                    self._active_event = None
+                    self._cooldown_until = event.last_active_mono + float(
+                        window.cooldown_seconds
+                    )
+            else:
+                if now - event.start_mono >= float(cfg.max_duration_seconds):
+                    event.last_active_mono = now
+                    event.last_active_wall = wall
+                    event.last_activity_wall = wall
+                    emissions.append(self._finalize(event, now, wall))
+                    self._active_event = None
+                    self._cooldown_until = now + float(cfg.cooldown_seconds)
+                elif (
+                    not any_activity
+                    and now - event.last_active_mono >= float(cfg.end_grace_seconds)
+                ):
+                    emissions.append(
+                        self._finalize(
+                            event, event.last_active_mono, event.last_active_wall
+                        )
+                    )
+                    self._active_event = None
+                    self._cooldown_until = event.last_active_mono + float(
+                        cfg.cooldown_seconds
+                    )
         else:
             if now >= self._cooldown_until and (motion_active or other_active):
                 types: set[str] = set()
@@ -1185,6 +1292,9 @@ class MonitorService:
                     start_wall=wall,
                     last_active_mono=now,
                     last_active_wall=wall,
+                    last_activity_wall=wall,
+                    last_strong_wall=wall if motion_active else None,
+                    last_weak_wall=wall if weak_active else None,
                     types=types,
                     person_count=person_count,
                     confidence=max_confidence,
@@ -1273,7 +1383,12 @@ class MonitorService:
 
     def _finalize(self, event: _ActiveEvent, end_mono: float, end_wall: datetime) -> _EventEmission:
         duration = max(0.0, float(end_mono) - float(event.start_mono))
-        minimum = max(0.001, int(self.settings.events.min_event_duration_ms) / 1000.0)
+        minimum_ms = (
+            int(self.settings.events.activity_window.min_event_duration_ms)
+            if self.settings.events.activity_window.enabled
+            else int(self.settings.events.min_event_duration_ms)
+        )
+        minimum = max(0.001, minimum_ms / 1000.0)
         minimum_end = event.start_wall + timedelta(seconds=minimum)
         monotonic_end = event.start_wall + timedelta(seconds=max(duration, minimum))
         # Preserve the actual last-frame wall time in the normal case.  A wall
@@ -1290,6 +1405,7 @@ class MonitorService:
         if not ordered:
             ordered = sorted(event.types)
         confidence = min(1.0, max(0.0, float(event.confidence)))
+        duration_ms = max(0, int(round((finish - event.start_wall).total_seconds() * 1000.0)))
         return _EventEmission(
             external_id=event.external_id,
             start_wall=event.start_wall,
@@ -1298,6 +1414,13 @@ class MonitorService:
             person_count=max(0, int(event.person_count)),
             confidence=round(confidence, 4),
             peak_jpeg=event.peak_jpeg,
+            duration_ms=duration_ms,
+            last_activity_wall=event.last_activity_wall or finish,
+            last_strong_wall=event.last_strong_wall,
+            last_weak_wall=event.last_weak_wall,
+            frames=1,
+            timezone="Asia/Shanghai",
+
         )
 
     # ------------------------------------------------------------- event queue
@@ -1338,6 +1461,15 @@ class MonitorService:
                 "model": self.settings.vision.model,
                 "prompt_version": CAPTION_PROMPT_VERSION,
                 "frames": 1,
+                "event_start_ms": int(round(emission.start_wall.timestamp() * 1000)),
+                "event_end_ms": int(round(emission.end_wall.timestamp() * 1000)),
+                "event_duration_ms": int(emission.duration_ms),
+                "event_start": iso_utc_ms(emission.start_wall),
+                "event_end": iso_utc_ms(emission.end_wall),
+                "duration_seconds": round(emission.duration_ms / 1000.0, 3),
+                "event_types": list(emission.types),
+                "person_count": int(emission.person_count),
+                "timezone": "Asia/Shanghai",
             }
         return payload
 
@@ -1351,7 +1483,14 @@ class MonitorService:
             self._bump("caption_calls")
             try:
                 text = self._caption_client.chat(
-                    event_caption_prompt(emission.types), emission.peak_jpeg
+                    event_caption_prompt(
+                        emission.types,
+                        start=iso_utc_ms(emission.start_wall),
+                        end=iso_utc_ms(emission.end_wall),
+                        duration_seconds=emission.duration_ms / 1000.0,
+                        person_count=emission.person_count,
+                    ),
+                    emission.peak_jpeg,
                 )
             except (MissingApiKeyError, ApiConfigError):
                 self._bump("caption_failures")
@@ -2191,7 +2330,9 @@ class MonitorService:
             if not isinstance(frame_bytes, (bytes, bytearray)) or not frame_bytes:
                 raise ValidationError("clip could not be decoded")
             try:
-                text = self._caption_client.chat(CLIP_CAPTION_PROMPT, bytes(frame_bytes))
+                text = self._caption_client.chat(
+                    clip_caption_prompt(start_ms, end_ms), bytes(frame_bytes)
+                )
             except (MissingApiKeyError, ApiConfigError):
                 self._set_error("caption API is not configured")
                 raise UnavailableError("caption API is not configured") from None

@@ -172,6 +172,10 @@ def make_settings(tmp_path: Path, **overrides: Any) -> ServiceSettings:
         "cooldown_seconds": 5.0,
         "max_duration_seconds": 30.0,
     }
+    # Existing service tests exercise the legacy state machine. New activity
+    # window tests opt in explicitly, while the deployed config default stays
+    # enabled=true.
+    event_kwargs.setdefault("activity_window", replace(base.events.activity_window, enabled=False))
     event_kwargs.update(event_overrides)
     camera_kwargs = {"loop_interval_seconds": 0.01}
     camera_kwargs.update(camera_overrides)

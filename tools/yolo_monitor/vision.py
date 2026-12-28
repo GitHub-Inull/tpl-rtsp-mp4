@@ -26,7 +26,7 @@ from .rois import (
     validate_calibration_rois,
 )
 
-CAPTION_PROMPT_VERSION = "yolo-caption-v1"
+CAPTION_PROMPT_VERSION = "yolo-caption-v2"
 PROPOSAL_PROMPT_VERSION = "yolo-proposal-v1"
 ALLOWED_PROPOSAL_FIELDS = frozenset(
     {
@@ -310,13 +310,54 @@ def parse_proposal_response(
     )
 
 
-def event_caption_prompt(event_types: list[str]) -> str:
+def event_caption_prompt(
+    event_types: list[str],
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    duration_seconds: float | None = None,
+    person_count: int | None = None,
+) -> str:
     safe_types = [item for item in event_types if item in {"bed_motion", "other_person"}]
     types_text = ", ".join(safe_types) if safe_types else "activity"
-    return (
+    prompt = (
         EVENT_CAPTION_PROMPT
-        + f" The event types detected by the local monitor are: {types_text}."
+        + f" 本地监控检测到的活动类型：{types_text}。"
     )
+    if person_count is not None:
+        prompt += f" 画面中检测到的人数峰值：{int(person_count)}。"
+    if start and end:
+        prompt += (
+            f" 本事件窗口：{start} 至 {end}；"
+            + (
+                f"持续约 {float(duration_seconds):.1f} 秒。"
+                if duration_seconds is not None
+                else "。"
+            )
+        )
+        prompt += (
+            " 请概括这个时间窗口内可见的活动过程；"
+            "不要猜测采样时间之外的具体动作或人物身份。"
+        )
+    return prompt
+
+
+def clip_caption_prompt(
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+    *,
+    timezone_label: str = "Asia/Shanghai",
+) -> str:
+    """Prompt for a clip re-caption, including the full clip interval."""
+
+    prompt = CLIP_CAPTION_PROMPT
+    if start_ms is not None or end_ms is not None:
+        prompt += (
+            f" 片段范围（毫秒）：start_ms={start_ms}, end_ms={end_ms}；"
+            f"显示时区={timezone_label}。"
+            " 仅根据提供的采样帧描述可见活动，不要猜测未采样时间的动作。"
+        )
+    return prompt
 
 
 __all__ = [
