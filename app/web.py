@@ -740,6 +740,11 @@ def require_api_token(request: Request, authorization: str | None = Header(defau
     # (possibly present) session user.
     request.state.audit_actor = "anonymous"
     token = settings.api_token
+    if not isinstance(token, str):
+        # Defense in depth: Settings.api_token is always a str, but a custom
+        # caller supplying a number (for example a YAML-parsed value) must not
+        # silently turn the numeric token into its scientific-notation str().
+        token = "" if token is None else str(token)
     if not token:
         return
     if not authorization or not authorization.lower().startswith("bearer "):

@@ -51,6 +51,20 @@ def _env_choice(name: str, default: str, choices: set[str]) -> str:
     return normalized if normalized in choices else default
 
 
+def _env_str(name: str, default: str = "") -> str:
+    """Read a secret/identifier env var without ever coercing it to a number.
+
+    ``os.environ`` values are strings, but one could be supplied as a non-str
+    by a caller/test.  ``str()`` is used instead of relying on the caller, so a
+    token such as ``0189191415411`` can never be turned into
+    ``1.89191415411e+11`` by a YAML parser or a float-coercing deployment tool.
+    """
+    value = os.getenv(name)
+    if value is None or not isinstance(value, str):
+        return str(default)
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     role: str
@@ -282,7 +296,7 @@ def load_settings() -> Settings:
         recorder_restart_delay_seconds=max(0, _env_int("RECORDER_RESTART_DELAY_SECONDS", 2)),
         recorder_max_restarts=max(0, _env_int("RECORDER_MAX_RESTARTS", 5)),
         recorder_restart_window_seconds=max(10, _env_int("RECORDER_RESTART_WINDOW_SECONDS", 300)),
-        api_token=os.getenv("API_TOKEN", "").strip(),
+        api_token=_env_str("API_TOKEN").strip(),
         host=os.getenv("WEB_HOST", "0.0.0.0"),
         port=_env_int("WEB_PORT", 8080),
         auth_session_ttl_seconds=min(
@@ -294,8 +308,8 @@ def load_settings() -> Settings:
         ),
         auth_lockout_seconds=min(86_400, max(0, _env_int("AUTH_LOCKOUT_SECONDS", 900))),
         audit_log_retention_days=max(0.0, _env_float("AUDIT_LOG_RETENTION_DAYS", 0.0)),
-        yolo_service_url=os.getenv("YOLO_SERVICE_URL", "").strip(),
-        yolo_service_token=os.getenv("YOLO_SERVICE_TOKEN", "").strip(),
+        yolo_service_url=_env_str("YOLO_SERVICE_URL").strip(),
+        yolo_service_token=_env_str("YOLO_SERVICE_TOKEN").strip(),
         yolo_service_timeout_seconds=min(
             120, max(1, _env_int_optional("YOLO_SERVICE_TIMEOUT_SECONDS", 10))
         ),

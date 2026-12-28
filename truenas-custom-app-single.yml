@@ -29,6 +29,9 @@ services:
       WEB_PORT: "8080"
       CAMERA_ID: camera1
       CAMERA_NAME: "室内监控"
+      # Keep this value quoted (a YAML string).  An unquoted numeric-looking
+      # token such as 0189191415411 is read as a number by YAML/JSON tooling
+      # and becomes 1.89191415411e+11, which makes every POST /api/events 401.
       API_TOKEN: "replace-with-a-long-random-token"
 
       # Recording sources: main stream for recording, substream for live preview.

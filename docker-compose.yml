@@ -34,6 +34,10 @@ services:
       WEB_PORT: 8080
       CAMERA_ID: ${CAMERA_ID:-camera1}
       CAMERA_NAME: ${CAMERA_NAME:-室内监控}
+      # The token below is Compose interpolation (always text), and the app
+      # never coerces it to a number.  Keep the .env value a string too: quote
+      # it if it looks numeric or has a leading zero (YAML/JSON tooling would
+      # otherwise read it as a float such as 1.89191415411e+11).
       API_TOKEN: ${API_TOKEN:-}
       # Web login/session/audit settings.  All users have the same permissions.
       AUTH_SESSION_TTL_SECONDS: ${AUTH_SESSION_TTL_SECONDS:-604800}

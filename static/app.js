@@ -25,6 +25,7 @@ const EVENT_TYPE_LABELS = {
 const state = {
   info: null,
   activeTab: 'playback',
+  initialTabApplied: false,
   hls: null,
   sessionId: null,
   bounds: null,
@@ -88,6 +89,8 @@ const state = {
   yoloPendingId: null,
   yoloLoadedPendingId: null,
   yoloPendingPreviewLoading: null,
+  yoloPendingLastSnapshot: null,
+  yoloPendingSeq: 0,
   yoloManualLease: null,
   yoloManualLeaseTimer: null,
   yoloDraw: null,
@@ -1922,6 +1925,52 @@ function yoloProposalId(proposal) {
   return typeof value === 'string' && value.trim() !== '' ? value : null;
 }
 
+function yoloPendingSignature(proposal) {
+  if (!proposal || typeof proposal !== 'object') return null;
+  const parts = [];
+  for (const key of ['proposal_id', 'base_version', 'generated_at', 'created_at']) {
+    if (proposal[key] !== undefined && proposal[key] !== null) parts.push(`${key}=${String(proposal[key])}`);
+  }
+  for (const key of ['bed_roi', 'person_roi', 'sofa_roi', 'other_person_roi']) {
+    if (proposal[key] !== undefined) parts.push(`${key}=${JSON.stringify(proposal[key])}`);
+  }
+  return parts.length ? parts.join('|') : null;
+}
+
+// Decide whether an incoming status payload may replace the pending proposal
+// shown to the operator.  If the same proposal_id comes back with a
+// different signature (a transient/mixed status response), skip it; the
+// backend never reuses a proposal_id, so a genuine replacement always has a
+// new ID.
+function yoloAcceptPending(pending) {
+  const next = {
+    id: yoloProposalId(pending),
+    signature: yoloPendingSignature(pending),
+  };
+  const last = state.yoloPendingLastSnapshot;
+  if (
+    next.id &&
+    last &&
+    last.id === next.id &&
+    last.signature !== next.signature
+  ) {
+    return false;
+  }
+  state.yoloPendingLastSnapshot = next;
+  return true;
+}
+
+async function yoloEnsurePendingProposal(proposalId) {
+  if (yoloProposalId(yoloPending()) !== proposalId) {
+    await loadYoloStatus(true);
+  }
+  return yoloProposalId(yoloPending()) === proposalId;
+}
+
+function yoloPendingSeqValue() {
+  return state.yoloPendingSeq;
+}
+
 function yoloDraftFrom(calibration) {
   const source = calibration || {};
   return {
@@ -2079,17 +2128,20 @@ function yoloUpdateControls() {
   if (auto) auto.disabled = !enabled;
   const pendingToggle = $('yolo-preview-pending');
   if (pendingToggle) {
-    pendingToggle.disabled = !hasPending || !proposalId || !configured || state.yoloBusy;
+    // Viewing the pending reference frame is optional; it must stay usable
+    // while a confirm/reject/auto action is in flight (yoloBusy) so its
+    // state can never be silently stuck off.
+    pendingToggle.disabled = !hasPending || !proposalId || !configured;
   }
-  const pendingLoaded =
-    hasPending &&
-    proposalId &&
-    state.yoloPreviewVariant === 'pending' &&
-    state.yoloLoadedPendingId === proposalId &&
-    state.yoloPendingPreviewLoading === null;
+  // Confirm/reject act on the exact proposal_id held in state; the backend
+  // compares it with the proposal it holds now and answers 409 on any change
+  // (stale ID, new proposal, new service epoch), which reloads the status and
+  // preview.  They must not require the reference-frame preview to be loaded
+  // first: a 5 s preview poll or a slow decode used to keep them disabled and
+  // swallow clicks, and the operator had to click twice.
   for (const id of ['yolo-confirm', 'yolo-reject']) {
     const el = $(id);
-    if (el) el.disabled = !enabled || !pendingLoaded;
+    if (el) el.disabled = !hasPending || !proposalId || !configured || state.yoloBusy;
   }
   const leaseToggle = $('yolo-preview-pending');
   if (leaseToggle && leaseLive && leaseToggle.checked) {
@@ -2102,6 +2154,14 @@ function yoloUpdateControls() {
 function yoloRenderStatus(data) {
   const previousPendingId = state.yoloPendingId;
   const previousVariant = state.yoloPreviewVariant;
+  if (!yoloAcceptPending(data.pending_proposal)) {
+    // Same proposal_id with different content: do not replace the pending
+    // proposal the operator is reviewing (and possibly about to reject).
+    yoloUpdateControls();
+    return;
+  }
+  const acceptedPendingId = yoloProposalId(data.pending_proposal);
+  if (acceptedPendingId !== state.yoloPendingId) state.yoloPendingSeq += 1;
   state.yoloStatus = data;
   state.yoloConfigured = data.configured !== false;
   state.yoloReachable = state.yoloConfigured;
@@ -2239,7 +2299,7 @@ function yoloRenderStatus(data) {
       yoloCalibrationMeta(pending)
     );
     $('yolo-pending-meta').textContent = proposalId
-      ? `提案 ID ${proposalId} · 勾选“查看 pending 提案”加载该提案参考帧后，才可确认或拒绝。`
+      ? `提案 ID ${proposalId} · 可直接确认或拒绝。勾选“查看 pending 提案”会加载该提案参考帧供对照（确认/拒绝不再要求先加载参考帧；提案已变化时服务端会拒绝并返回 409）。`
       : '服务未提供 proposal_id，无法确认或预览该提案；请刷新后重新查看。';
   } else {
     $('yolo-pending-summary').replaceChildren();
@@ -2334,8 +2394,7 @@ function yoloRenderStatus(data) {
   // is reported by 409/410 on save and then requires a fresh grab.
   const forcedCurrent = pending && !proposalId && previousVariant === 'pending';
   const removedPendingPreview = !pending && previousVariant === 'pending';
-  const changedPendingPreview =
-    pendingChanged && state.yoloPreviewVariant === 'pending';
+  const changedPendingPreview = previousVariant === 'pending' && previousPendingId !== proposalId;
   if (
     state.activeTab === 'yolo' &&
     state.yoloConfigured &&
@@ -2465,7 +2524,12 @@ function yoloGrantLease(frameId, responseHeaders) {
 }
 
 async function yoloStartManualLease() {
-  if (!state.yoloConfigured || !state.yoloReachable || state.yoloBusy) return;
+  if (!state.yoloConfigured || !state.yoloReachable) return;
+  if (state.yoloBusy) {
+    // Never swallow a click silently: say why nothing happened.
+    yoloSetManualError('上一项 YOLO 操作仍在处理，请稍候再抓取当前帧。');
+    return;
+  }
   state.yoloBusy = true;
   state.yoloPreviewVariant = 'current';
   const pendingToggle = $('yolo-preview-pending');
@@ -2774,7 +2838,9 @@ function yoloPreviewLoaded() {
     state.yoloPreviewNextFrameId = null;
   }
   if (state.yoloPreviewVariant === 'pending' && state.yoloPendingPreviewLoading) {
-    state.yoloLoadedPendingId = state.yoloPendingPreviewLoading;
+    if (state.yoloPendingPreviewLoading === yoloProposalId(yoloPending())) {
+      state.yoloLoadedPendingId = state.yoloPendingPreviewLoading;
+    }
     state.yoloPendingPreviewLoading = null;
   } else if (state.yoloPreviewVariant !== 'pending') {
     state.yoloLoadedPendingId = null;
@@ -2857,6 +2923,7 @@ async function refreshYoloPreview() {
   const requestId = ++state.yoloPreviewRequestId;
   const variant = state.yoloPreviewVariant;
   const pendingProposalId = variant === 'pending' ? yoloProposalId(yoloPending()) : null;
+  const pendingSeq = variant === 'pending' ? yoloPendingSeqValue() : null;
   if (variant === 'pending') state.yoloPendingPreviewLoading = pendingProposalId;
   const params = new URLSearchParams();
   params.set('variant', variant);
@@ -2892,6 +2959,16 @@ async function refreshYoloPreview() {
     const blob = await response.blob();
     if (requestId !== state.yoloPreviewRequestId) return;
     if (yoloLeaseInFlight()) return;
+    if (variant === 'pending') {
+      // A pending preview belongs to the proposal that was current when the
+      // request started; drop it if the proposal changed while the JPEG was
+      // downloading (avoids a wrong "loaded" binding and stale picture).
+      if (state.yoloPreviewVariant !== 'pending') return;
+      if (pendingSeq !== yoloPendingSeqValue()) {
+        state.yoloPendingPreviewLoading = null;
+        return;
+      }
+    }
     const nextUrl = URL.createObjectURL(blob);
     const previousUrl = state.yoloPreviewUrl;
     state.yoloPreviewUrl = nextUrl;
@@ -2958,19 +3035,20 @@ function stopYoloPolling() {
   }
 }
 
-async function yoloAction(path, payload, errorPrefix, successMessage, afterSuccess) {
+async function yoloAction(path, payload, errorPrefix, successMessage, afterSuccess, handleEvent) {
   state.yoloBusy = true;
   yoloUpdateControls();
   yoloSetManualError('');
   yoloSetError('');
   try {
+    if (handleEvent) await handleEvent();
     const result = await api(path, {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     });
     if (afterSuccess) afterSuccess(result);
     await loadYoloStatus(true);
-    if (state.activeTab === 'yolo') refreshYoloPreview();
+    if (state.activeTab === 'yolo' && !yoloLeaseInFlight()) refreshYoloPreview();
     showToast(successMessage);
     return result;
   } catch (err) {
@@ -3071,13 +3149,8 @@ async function yoloConfirmProposal() {
     loadYoloStatus(true);
     return;
   }
-  if (
-    state.yoloPreviewVariant !== 'pending' ||
-    state.yoloLoadedPendingId !== proposalId ||
-    state.yoloPendingPreviewLoading !== null
-  ) {
-    yoloSetError('请先加载该 pending 提案的参考帧，再确认；不会凭最新轮询结果直接应用。');
-    yoloUpdateControls();
+  if (state.yoloBusy) {
+    yoloSetError('上一项 YOLO 操作仍在处理，请稍候再确认提案。');
     return;
   }
   await yoloAction(
@@ -3088,6 +3161,13 @@ async function yoloConfirmProposal() {
     () => {
       state.yoloDraftDirty = false;
       state.yoloLoadedPendingId = null;
+    },
+    async () => {
+      if (!(await yoloEnsurePendingProposal(proposalId))) {
+        const error = new Error('pending 提案已变化，请重新查看后再确认');
+        error.status = 409;
+        throw error;
+      }
     }
   );
 }
@@ -3100,15 +3180,14 @@ async function yoloRejectProposal() {
     loadYoloStatus(true);
     return;
   }
-  if (
-    state.yoloPreviewVariant !== 'pending' ||
-    state.yoloLoadedPendingId !== proposalId ||
-    state.yoloPendingPreviewLoading !== null
-  ) {
-    yoloSetError('请先加载该 pending 提案的参考帧，再拒绝；不会凭最新轮询结果直接操作。');
-    yoloUpdateControls();
+  if (state.yoloBusy) {
+    yoloSetError('上一项 YOLO 操作仍在处理，请稍候再拒绝提案。');
     return;
   }
+  // Rejecting does not apply any calibration, so it does not wait for the
+  // reference-frame preview to load (or for the operator to open the preview
+  // at all).  It still targets the exact proposal_id being shown and the
+  // backend answers 409 when the pending proposal changed.
   await yoloAction(
     '/api/yolo/calibration/reject',
     { proposal_id: proposalId },
@@ -3116,6 +3195,13 @@ async function yoloRejectProposal() {
     '已拒绝提案',
     () => {
       state.yoloLoadedPendingId = null;
+    },
+    async () => {
+      if (!(await yoloEnsurePendingProposal(proposalId))) {
+        const error = new Error('pending 提案已变化，请重新查看后再拒绝');
+        error.status = 409;
+        throw error;
+      }
     }
   );
 }
@@ -3123,6 +3209,13 @@ async function yoloRejectProposal() {
 async function yoloToggleAuto() {
   const toggle = $('yolo-auto-toggle');
   const desired = toggle.checked === true;
+  if (state.yoloBusy) {
+    // Another YOLO action is in flight; restore the checkbox so it does not
+    // show an unsent state, and tell the operator why.
+    toggle.checked = !desired;
+    yoloSetError('上一项 YOLO 操作仍在处理，请稍候再切换自动重标定。');
+    return;
+  }
   state.yoloBusy = true;
   yoloUpdateControls();
   yoloSetError('');
@@ -3758,34 +3851,56 @@ function resetAuditFilters() {
 // ---- tabs / init --------------------------------------------------------
 
 function switchTab(name) {
+  const target = name || 'playback';
   if (
     state.activeTab === 'yolo' &&
-    name !== 'yolo' &&
+    target !== 'yolo' &&
     state.yoloManualLease &&
     (state.yoloManualLease.state === 'active' || state.yoloManualLease.state === 'loading')
   ) {
     yoloExpireLease('已离开 YOLO 页签，标定帧冻结已取消；返回后请重新抓取。');
   }
-  state.activeTab = name;
+  state.activeTab = target;
   document.querySelectorAll('.tab').forEach((tab) => {
-    tab.classList.toggle('active', tab.dataset.tab === name);
+    tab.classList.toggle('active', tab.dataset.tab === target);
   });
   document.querySelectorAll('.tab-panel').forEach((panel) => {
-    panel.hidden = panel.id !== `tab-${name}`;
+    panel.hidden = panel.id !== `tab-${target}`;
   });
-  if (name === 'events') {
+  if (target === 'events') {
     loadEvents();
-  } else if (name === 'segments') {
+  } else if (target === 'segments') {
     loadSegments();
-  } else if (name === 'yolo') {
+  } else if (target === 'yolo') {
     loadYoloStatus().then((ok) => {
       if (ok && state.yoloConfigured) refreshYoloPreview();
     });
-  } else if (name === 'users') {
+  } else if (target === 'users') {
     loadUsers();
-  } else if (name === 'audit') {
+  } else if (target === 'audit') {
     loadAuditLogs();
   }
+  return target;
+}
+
+// Honour the server-rendered visible panel (and a #hash tab link) on first
+// load so the initial `activeTab` never disagrees with the DOM: otherwise tab
+// gating (e.g. YOLO status/preview refresh) silently skips the visible tab.
+function applyInitialTab() {
+  if (state.initialTabApplied) return;
+  state.initialTabApplied = true;
+  let initial = '';
+  const hash = (window.location && window.location.hash) || '';
+  if (hash.startsWith('#') && hash.length > 1) {
+    initial = hash.slice(1);
+  }
+  if (!initial) {
+    document.querySelectorAll('.tab-panel').forEach((panel) => {
+      if (panel.hidden === false) initial = String(panel.id || '').replace(/^tab-/, '');
+    });
+  }
+  const tab = document.querySelector(`.tab[data-tab="${initial}"]`);
+  if (tab && initial && initial !== state.activeTab) switchTab(initial);
 }
 
 function resetSearchAndReload() {
@@ -3797,6 +3912,7 @@ function resetSearchAndReload() {
 function init() {
   state.hlsSupported = !!(window.Hls && window.Hls.isSupported());
   state.nativeHls = !!$('video').canPlayType('application/vnd.apple.mpegurl');
+  applyInitialTab();
 
   document.querySelectorAll('.tab').forEach((tab) => {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab));

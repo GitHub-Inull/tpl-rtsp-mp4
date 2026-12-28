@@ -110,14 +110,28 @@ def test_yolo_manual_ui_has_no_door_roi_and_applies_pending():
     assert "state:'loading'" in function("yoloGrantLease")
     assert "state.yoloPreviewNextStale" in function("refreshYoloPreview")
     # Pending proposals only change current after an explicit confirm/reject
-    # carrying the exact proposal ID (not "whatever is current").
+    # carrying the exact proposal ID (not "whatever is current").  The UI no
+    # longer gates these buttons on the reference-frame preview having loaded
+    # (that gate swallowed the first click and required clicking twice).
     assert "yolo-confirm" in function("init")
     assert "'/api/yolo/calibration/confirm'" in function("yoloConfirmProposal")
     assert "'/api/yolo/calibration/reject'" in function("yoloRejectProposal")
     assert "proposal_id:proposalId" in function("yoloConfirmProposal")
     assert "proposal_id:proposalId" in function("yoloRejectProposal")
-    assert "state.yoloLoadedPendingId!==proposalId" in function("yoloConfirmProposal")
-    assert "state.yoloLoadedPendingId!==proposalId" in function("yoloRejectProposal")
+    confirm = function("yoloConfirmProposal")
+    reject = function("yoloRejectProposal")
+    for code in (confirm, reject):
+        assert "yoloLoadedPendingId!==proposalId" not in code
+        assert "yoloPendingPreviewLoading" not in code
+        assert "yoloPreviewVariant!=='pending'" not in code
+        assert "yoloEnsurePendingProposal(proposalId)" in code
+    assert "state.yoloLoadedPendingId===proposalId" not in function("yoloUpdateControls")
+    assert "state.yoloLoadedPendingId===proposalId" not in APP_JS
+    controls = function("yoloUpdateControls")
+    # Confirm/reject stay clickable while a status/preview poll runs (only a
+    # running YOLO action disables them), and never depend on a loaded preview.
+    assert "el.disabled=!hasPending||!proposalId||!configured||state.yoloBusy" in controls
+    assert "pendingLoaded" not in controls
     assert "err.status===409||err.status===410" in function("yoloAction")
     assert "loadYoloStatus(true)" in function("yoloAction")
 
