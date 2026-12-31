@@ -54,9 +54,14 @@ class CameraSettings:
 class ActivityWindowSettings:
     """Episode hysteresis settings that aggregate one person's action window.
 
+    With ``enabled=true`` the activity window is a *strict* episode: formal
+    events are only emitted once one type's real, metered evidence span reaches
+    ``min_observed_seconds`` (never padded with ``min_event_duration_ms``).
+    Silence, unknown frame gaps and stream gaps are not evidence, and a gap
+    longer than ``max_evidence_gap_seconds`` starts a new evidence span.
     ``weak`` only extends an episode already started by strong motion or an
     other-person trigger; it never starts a standalone event.  Legacy fields on
-    EventSettings remain the fallback when ``enabled`` is explicitly disabled.
+    EventSettings remain the behaviour when ``enabled`` is explicitly disabled.
     """
 
     enabled: bool = True
@@ -66,6 +71,8 @@ class ActivityWindowSettings:
     cooldown_seconds: float = 5.0
     max_duration_seconds: float = 300.0
     min_event_duration_ms: int = 1000
+    min_observed_seconds: float = 30.0
+    max_evidence_gap_seconds: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -503,8 +510,43 @@ def _build_activity_window(raw: Mapping[str, Any]) -> ActivityWindowSettings:
             minimum=1,
             maximum=60_000,
         ),
+        "min_observed_seconds": _number(
+            get("min_observed_seconds"),
+            "events.activity_window.min_observed_seconds",
+            minimum=0.0,
+            maximum=86_400.0,
+            minimum_exclusive=True,
+        ),
+        "max_evidence_gap_seconds": _number(
+            get("max_evidence_gap_seconds"),
+            "events.activity_window.max_evidence_gap_seconds",
+            minimum=0.0,
+            maximum=86_400.0,
+            minimum_exclusive=True,
+        ),
     }
-    return ActivityWindowSettings(**values)
+    window = ActivityWindowSettings(**values)
+    if window.enabled and window.min_observed_seconds < 30.0:
+        raise ConfigError(
+            "events.activity_window.min_observed_seconds must be at least 30 "
+            "when activity_window.enabled is true"
+        )
+    if window.min_observed_seconds > window.max_duration_seconds:
+        raise ConfigError(
+            "events.activity_window.min_observed_seconds must not exceed "
+            "max_duration_seconds"
+        )
+    if window.max_evidence_gap_seconds > window.min_observed_seconds:
+        raise ConfigError(
+            "events.activity_window.max_evidence_gap_seconds must not exceed "
+            "min_observed_seconds"
+        )
+    if window.max_evidence_gap_seconds > window.end_grace_seconds:
+        raise ConfigError(
+            "events.activity_window.max_evidence_gap_seconds must not exceed "
+            "end_grace_seconds"
+        )
+    return window
 
 
 def _build_main_tracking(raw: Mapping[str, Any]) -> MainTrackingSettings:

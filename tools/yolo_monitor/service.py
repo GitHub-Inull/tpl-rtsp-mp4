@@ -105,6 +105,21 @@ class _ActiveEvent:
     last_activity_wall: datetime | None = None
     last_strong_wall: datetime | None = None
     last_weak_wall: datetime | None = None
+    formal: bool = False
+    evidence_seconds: float = 0.0
+    threshold_seconds: float = 0.0
+
+
+@dataclass
+class _Evidence:
+    start_mono: float
+    last_mono: float
+
+    def span(self, now: float, max_gap: float) -> float:
+        gap = max(0.0, now - self.last_mono)
+        if gap > max_gap:
+            return 0.0
+        return max(0.0, self.last_mono + gap - self.start_mono)
 
 
 @dataclass
@@ -122,6 +137,9 @@ class _EventEmission:
     last_weak_wall: datetime | None = None
     frames: int = 1
     timezone: str = "Asia/Shanghai"
+    formal: bool = True
+    evidence_seconds: float = 0.0
+    threshold_seconds: float = 0.0
 
 
 @dataclass
@@ -451,6 +469,11 @@ class MonitorService:
         self._latest_poses: list[PoseObservation] = []
         self._last_frame_at: datetime | None = None
         self._last_error: str | None = None
+        # Last real evidence timestamp; survives _drop_all_evidence_locked so a
+        # stream gap/stop can settle at the last evidence after the episode
+        # already finalized on max_duration.
+        self._last_full_evidence_mono: float | None = None
+        self._last_full_evidence_wall: datetime | None = None
 
         self._prev_main_bbox: tuple[float, float, float, float] | None = None
         self._prev_pose_keypoints: tuple[tuple[float, float, float], ...] | None = None
@@ -465,7 +488,16 @@ class MonitorService:
         self._other_streak = 0
         self._weak_motion_streak = 0
         self._active_event: _ActiveEvent | None = None
+        self._evidence: dict[str, _Evidence] = {}
+        self._candidate_person_count = 0
+        self._candidate_confidence = 0.0
+        self._candidate_peak_jpeg: bytes | None = None
+        self._candidate_peak_score: float = -1.0
+        self._candidate_last_mono: float | None = None
+        self._candidate_last_wall: datetime | None = None
+        self._previous_trigger_frame = False
         self._cooldown_until = 0.0
+        self._strict_evidence_broken = False
 
         self._shift_detector: Callable[[np.ndarray], bool] | None = None
         self._shift_reference_version: int | None = None
@@ -491,6 +523,7 @@ class MonitorService:
             for name in (
                 "events_queued",
                 "events_posted",
+                "short_alerts",
                 "events_failed",
                 "events_dropped",
                 "events_dropped_nas_unconfigured",
@@ -574,6 +607,107 @@ class MonitorService:
             float(cfg.activity_window.max_duration_seconds)
             if cfg.activity_window.enabled
             else float(cfg.max_duration_seconds)
+        )
+
+    def _activity_window_enabled(self) -> bool:
+        return bool(self.settings.events.activity_window.enabled)
+
+    def _evidence_threshold_seconds(self) -> float:
+        window = self.settings.events.activity_window
+        return max(
+            float(window.min_observed_seconds),
+            float(window.min_event_duration_ms) / 1000.0,
+        )
+
+    def _evidence_span_locked(self, kind: str, now: float) -> float:
+        window = self.settings.events.activity_window
+        evidence = self._evidence.get(kind)
+        if evidence is None:
+            return 0.0
+        return evidence.span(now, float(window.max_evidence_gap_seconds))
+
+    def _record_evidence_locked(
+        self, kind: str, now: float, wall: datetime
+    ) -> _Evidence:
+        """Accumulate one type's real evidence without counting silence.
+
+        A frame gap (including process pause) is never evidence: a gap larger
+        than ``max_evidence_gap_seconds`` starts a new span (and the old span
+        does not carry over).  A shorter gap is treated as an ordinary frame
+        interval for the same continuous evidence span.
+        """
+
+        window = self.settings.events.activity_window
+        evidence = self._evidence.get(kind)
+        if evidence is not None:
+            gap = max(0.0, now - evidence.last_mono)
+            if gap > float(window.max_evidence_gap_seconds):
+                del self._evidence[kind]
+                evidence = None
+        if evidence is None:
+            evidence = _Evidence(start_mono=now, last_mono=now)
+        else:
+            evidence.last_mono = now
+        self._evidence[kind] = evidence
+        return evidence
+
+    def _drop_evidence_locked(self, kind: str) -> None:
+        self._evidence.pop(kind, None)
+
+    def _boundary_wall_locked(self, event: _ActiveEvent) -> datetime:
+        """Wall time of the last evidence strictly inside the max window.
+
+        The strict max boundary is enforced on the monotonic clock.  When a
+        sample after the boundary would otherwise publish its own wall time
+        (and push the event past ``max_duration_seconds``), the end wall is
+        derived from the event start wall plus the clamped monotonic offset,
+        so published ``start``/``end`` never exceed ``max_duration_seconds``.
+        """
+
+        max_duration = float(self.settings.events.activity_window.max_duration_seconds)
+        offset = min(
+            max(0.0, event.last_active_mono - event.start_mono),
+            max_duration,
+        )
+        return event.start_wall + timedelta(seconds=offset)
+
+    def _drop_all_evidence_locked(self) -> None:
+        self._evidence.clear()
+        self._strict_evidence_broken = False
+        self._candidate_person_count = 0
+        self._candidate_confidence = 0.0
+        self._candidate_peak_jpeg = None
+        self._candidate_peak_score = -1.0
+        self._candidate_last_mono = None
+        self._candidate_last_wall = None
+
+    def _last_evidence_mono_locked(self) -> float | None:
+        return self._last_full_evidence_mono
+
+    def _last_evidence_wall_locked(self) -> datetime | None:
+        return self._last_full_evidence_wall
+
+    def _evidence_reached_threshold_locked(self, now: float) -> bool:
+        threshold = self._evidence_threshold_seconds()
+        return any(
+            self._evidence_span_locked(kind, now) >= threshold
+            for kind in self._evidence
+        )
+
+    def _previous_evidence_all_expired_locked(self, now: float, max_gap: float) -> bool:
+        """True when every previously active evidence type has expired.
+
+        Evidence continuity is per type.  A cross-type change is not a break
+        while the previous type is still fresh (a staggered type may take
+        over).  The episode is broken only when no evidence has arrived for
+        longer than ``max_gap`` for all previously active types, e.g. a frame
+        gap with no frames in between.
+        """
+
+        if not self._evidence:
+            return False
+        return all(
+            now - item.last_mono > max_gap for item in self._evidence.values()
         )
 
     def _warn_rate_limited(self, kind: str, message: str, *args: Any) -> None:
@@ -789,6 +923,19 @@ class MonitorService:
                 self._cooldown_until = active.last_active_mono + float(
                     self._event_cooldown_seconds()
                 )
+            if self._activity_window_enabled():
+                self._settle_strict_episode_locked(
+                    emissions,
+                    end_mono=(
+                        self._active_event.last_active_mono
+                        if self._active_event is not None
+                        else (
+                            self._last_evidence_mono_locked()
+                            or (active.last_active_mono if active is not None else self._monotonic())
+                        )
+                    ),
+                )
+                self._drop_all_evidence_locked()
         for emission in emissions:
             self._queue_emission(emission, allow_without_worker=True)
         self._events_flush_ready.set()
@@ -1000,6 +1147,18 @@ class MonitorService:
             self._motion_streak = 0
             self._other_streak = 0
             self._weak_motion_streak = 0
+            if self._activity_window_enabled():
+                # A stream gap is not evidence.  Settle the strict episode at
+                # its last real evidence and start a fresh episode afterwards.
+                self._settle_strict_episode_locked(
+                    emissions,
+                    end_mono=(
+                        self._active_event.last_active_mono
+                        if self._active_event is not None
+                        else (self._last_evidence_mono_locked() or current_mono)
+                    ),
+                )
+                self._drop_all_evidence_locked()
             active = self._active_event
             grace = self._window_grace_seconds()
             max_duration = self._window_max_duration_seconds()
@@ -1055,6 +1214,16 @@ class MonitorService:
                 self._cooldown_until = active.last_active_mono + float(
                     self._event_cooldown_seconds()
                 )
+            if self._activity_window_enabled():
+                self._settle_strict_episode_locked(
+                    emissions,
+                    end_mono=(
+                        self._active_event.last_active_mono
+                        if self._active_event is not None
+                        else (self._last_evidence_mono_locked() or now)
+                    ),
+                )
+                self._drop_all_evidence_locked()
             return emissions, None
         current_version = int(current["version"])
         if self._shift_reference_version != current_version:
@@ -1077,6 +1246,16 @@ class MonitorService:
         if person_roi is None:
             # A calibration without a usable main person area cannot drive the
             # state machine; drop the previous main-person tracking.
+            if self._activity_window_enabled():
+                self._settle_strict_episode_locked(
+                    emissions,
+                    end_mono=(
+                        self._active_event.last_active_mono
+                        if self._active_event is not None
+                        else (self._last_evidence_mono_locked() or now)
+                    ),
+                )
+                self._drop_all_evidence_locked()
             self._prev_main_bbox = None
             self._prev_pose_keypoints = None
             self._prev_frame = frame.copy()
@@ -1291,81 +1470,81 @@ class MonitorService:
             and self._weak_motion_streak >= int(window.weak_confirm_frames)
         )
 
+        # ``motion_above`` / ``other_trigger`` are high-confidence frame
+        # evidence; the confirmed flags are the legacy trigger states.
+        cand_types: set[str] = set()
+        if motion_active or motion_above:
+            if not (tracking.enabled and tracked_outside):
+                cand_types.add("bed_motion")
+        if other_active and other_trigger:
+            cand_types.add("other_person")
+        elif not cand_types and not main_leave_active and other_trigger:
+            cand_types.add("other_person")
+        if main_leave_active:
+            cand_types.add("main_person_leave_area")
+        if (
+            self._main_leave_confirmed
+            and tracking.enabled
+            and not self._main_track_inside
+            and tracked_outside
+        ):
+            cand_types.add("main_person_leave_area")
+        weak_extension = bool(motion_above and motion_score >= float(window.weak_motion_threshold) or weak_active)
         any_activity = motion_active or other_active or main_leave_active
         peak_candidate = 0.0
         if (
             any_activity
             or weak_active
+            or cand_types
             or self._active_event is not None
+            or (window.enabled and self._evidence)
         ):
             peak_candidate = self._peak_score(
                 frame, motion_score, motion_above, other_trigger, detections, main
             )
         else:
             self._bump("sharpness_skips")
-
-        if self._active_event is not None:
-            event = self._active_event
-            event.person_count = max(event.person_count, person_count)
-            event.confidence = max(event.confidence, max_confidence)
-            if motion_active:
-                event.types.add("bed_motion")
-                event.last_strong_wall = wall
-            if other_active:
-                event.types.add("other_person")
-            if main_leave_active:
-                event.types.add("main_person_leave_area")
-            if any_activity:
-                event.last_active_mono = now
-                event.last_active_wall = wall
-                event.last_activity_wall = wall
-                self._update_peak_locked(event, frame, peak_candidate)
-            if window.enabled:
-                # A weak action keeps an existing episode alive but never
-                # creates one by itself. A short drop below the strong
-                # threshold is therefore drain, not a new event.
-                weak_active = (
-                    window.enabled
-                    and motion_score >= float(window.weak_motion_threshold)
-                    and self._weak_motion_streak >= int(window.weak_confirm_frames)
-                )
-                if weak_active:
+        cand_peak = 0.0
+        if (cand_types and (any_activity or weak_extension)) or (
+            window.enabled
+            and self._active_event is not None
+            and weak_extension
+        ):
+            cand_peak = self._peak_score(
+                frame, motion_score, motion_above, other_trigger, detections, main
+            )
+        if window.enabled:
+            self._update_strict_episode_locked(
+                frame,
+                wall,
+                now,
+                emissions,
+                cand_peak,
+                cand_types=cand_types,
+                motion_active=motion_active,
+                other_active=other_active,
+                main_leave_active=main_leave_active,
+                weak_extension=weak_extension,
+                person_count=person_count,
+                max_confidence=max_confidence,
+            )
+        else:
+            if self._active_event is not None:
+                event = self._active_event
+                event.person_count = max(event.person_count, person_count)
+                event.confidence = max(event.confidence, max_confidence)
+                if motion_active:
+                    event.types.add("bed_motion")
+                    event.last_strong_wall = wall
+                if other_active:
+                    event.types.add("other_person")
+                if main_leave_active:
+                    event.types.add("main_person_leave_area")
+                if any_activity:
                     event.last_active_mono = now
                     event.last_active_wall = wall
                     event.last_activity_wall = wall
-                    event.last_weak_wall = wall
-                    if not any_activity:
-                        peak_candidate = self._peak_score(
-                            frame,
-                            motion_score,
-                            motion_above,
-                            other_trigger,
-                            detections,
-                            main,
-                        )
                     self._update_peak_locked(event, frame, peak_candidate)
-                if now - event.start_mono >= float(window.max_duration_seconds):
-                    event.last_active_mono = now
-                    event.last_active_wall = wall
-                    event.last_activity_wall = wall
-                    emissions.append(self._finalize(event, now, wall))
-                    self._active_event = None
-                    self._cooldown_until = now + float(window.cooldown_seconds)
-                elif (
-                    not any_activity
-                    and now - event.last_active_mono
-                    >= float(window.end_grace_seconds)
-                ):
-                    emissions.append(
-                        self._finalize(
-                            event, event.last_active_mono, event.last_active_wall
-                        )
-                    )
-                    self._active_event = None
-                    self._cooldown_until = event.last_active_mono + float(
-                        window.cooldown_seconds
-                    )
-            else:
                 if now - event.start_mono >= float(cfg.max_duration_seconds):
                     event.last_active_mono = now
                     event.last_active_wall = wall
@@ -1386,33 +1565,32 @@ class MonitorService:
                     self._cooldown_until = event.last_active_mono + float(
                         cfg.cooldown_seconds
                     )
-        else:
-            if now >= self._cooldown_until and (
-                motion_active or other_active or main_leave_active
-            ):
-                types: set[str] = set()
-                if motion_active:
-                    types.add("bed_motion")
-                if other_active:
-                    types.add("other_person")
-                if main_leave_active:
-                    types.add("main_person_leave_area")
-                event = _ActiveEvent(
-                    external_id=f"yolo-{self.settings.stream_id}-{uuid.uuid4().hex}",
-                    start_mono=now,
-                    start_wall=wall,
-                    last_active_mono=now,
-                    last_active_wall=wall,
-                    last_activity_wall=wall,
-                    last_strong_wall=wall if motion_active else None,
-                    last_weak_wall=wall if weak_active else None,
-                    types=types,
-                    person_count=person_count,
-                    confidence=max_confidence,
-                )
-                self._update_peak_locked(event, frame, peak_candidate)
-                self._active_event = event
-
+            else:
+                if now >= self._cooldown_until and (
+                    motion_active or other_active or main_leave_active
+                ):
+                    types: set[str] = set()
+                    if motion_active:
+                        types.add("bed_motion")
+                    if other_active:
+                        types.add("other_person")
+                    if main_leave_active:
+                        types.add("main_person_leave_area")
+                    event = _ActiveEvent(
+                        external_id=f"yolo-{self.settings.stream_id}-{uuid.uuid4().hex}",
+                        start_mono=now,
+                        start_wall=wall,
+                        last_active_mono=now,
+                        last_active_wall=wall,
+                        last_activity_wall=wall,
+                        last_strong_wall=wall if motion_active else None,
+                        last_weak_wall=wall if weak_active else None,
+                        types=types,
+                        person_count=person_count,
+                        confidence=max_confidence,
+                    )
+                    self._update_peak_locked(event, frame, peak_candidate)
+                    self._active_event = event
         auto_request: _AutoRequest | None = None
         if self._shift_detector is not None and now >= self._auto_cooldown_until:
             try:
@@ -1492,19 +1670,354 @@ class MonitorService:
         event.peak_jpeg = encoded
         event.peak_score = float(score)
 
-    def _finalize(self, event: _ActiveEvent, end_mono: float, end_wall: datetime) -> _EventEmission:
-        duration = max(0.0, float(end_mono) - float(event.start_mono))
-        minimum_ms = (
-            int(self.settings.events.activity_window.min_event_duration_ms)
-            if self.settings.events.activity_window.enabled
-            else int(self.settings.events.min_event_duration_ms)
+    def _update_strict_episode_locked(
+        self,
+        frame: np.ndarray,
+        wall: datetime,
+        now: float,
+        emissions: list[_EventEmission],
+        cand_peak: float,
+        *,
+        cand_types: set[str],
+        motion_active: bool,
+        other_active: bool,
+        main_leave_active: bool,
+        weak_extension: bool,
+        person_count: int,
+        max_confidence: float,
+    ) -> None:
+        """Strict ``activity_window`` episode with per-type real evidence.
+
+        Each type has its own evidence span.  A frame without a confirmed
+        trigger is not evidence for any type.  A span accumulates across
+        consecutive type-present frames; silence and stream gaps do not add
+        time, and a gap above ``max_evidence_gap_seconds`` discards the old
+        span.  The first type reaching ``min_observed_seconds`` promotes the
+        candidate to a formal event.  Only a continuing trigger of that type
+        extends the formal event; a lone short blip cannot.
+        """
+
+        window = self.settings.events.activity_window
+        if (
+            self._active_event is not None
+            and now - self._active_event.start_mono
+            >= float(window.max_duration_seconds)
+        ):
+            # Hard boundary reached on this sample: settle at the last real
+            # evidence strictly inside the window, then continue processing
+            # this frame as potential evidence for a new segment.
+            self._finalize_strict_locked(
+                emissions,
+                end_mono=min(
+                    self._active_event.last_active_mono,
+                    self._active_event.start_mono
+                    + float(window.max_duration_seconds),
+                ),
+                end_wall=self._boundary_wall_locked(self._active_event),
+            )
+        threshold = self._evidence_threshold_seconds()
+        max_duration = float(window.max_duration_seconds)
+        grace = float(window.end_grace_seconds)
+        cooldown = float(window.cooldown_seconds)
+        max_gap = float(window.max_evidence_gap_seconds)
+        any_trigger = bool(cand_types)
+        legacy_trigger = motion_active or other_active or main_leave_active
+        evidence_types = set(cand_types) if any_trigger else set()
+        if now < self._cooldown_until:
+            evidence_types = set()
+            any_trigger = False
+        # A frame with no evidence while an episode is open breaks the
+        # episode's evidence continuity.  When evidence returns it is a NEW
+        # segment: settle the old episode at its last real evidence first so
+        # the restarted evidence accumulates from zero and can become its own
+        # (second) event.  cooldown is anchored at the settled end and is
+        # still honoured by the promotion guard below.
+        if self._active_event is not None and not evidence_types:
+            self._strict_evidence_broken = True
+        if self._active_event is not None and evidence_types:
+            # Evidence continuity is judged per type against the previously
+            # active evidence.  The episode is broken only when EVERY
+            # previously active type has expired (no evidence for longer than
+            # max_evidence_gap_seconds, e.g. a frame gap with no frames at
+            # all).  While any previous evidence is still fresh the event may
+            # continue, so a continuous staggered type does not trigger this
+            # break.
+            if self._strict_evidence_broken or self._previous_evidence_all_expired_locked(now, max_gap):
+                self._strict_evidence_broken = False
+                event = self._active_event
+                emissions.append(
+                    self._finalize(event, event.last_active_mono, event.last_active_wall)
+                )
+                self._active_event = None
+                self._cooldown_until = event.last_active_mono + cooldown
+                self._drop_all_evidence_locked()
+                if now < self._cooldown_until:
+                    # The settled episode's cooldown still applies to the
+                    # restarted segment.
+                    evidence_types = set()
+                    any_trigger = False
+        if self._active_event is None:
+            self._strict_evidence_broken = False
+        was_continuing = bool(self._previous_trigger_frame)
+        # Detect a NEW evidence span before recording: when EVERY kind in this
+        # frame's evidence is new or had expired, the evidence restarts and
+        # candidate statistics from the previous span must not leak into it.
+        # (Checking after recording can never be true because the keys were
+        # just inserted/refreshed.)  The test is over the whole set and does
+        # not depend on hash iteration order.
+        is_new_span = bool(evidence_types) and all(
+            self._evidence.get(kind) is None
+            or now - self._evidence[kind].last_mono > max_gap
+            for kind in sorted(evidence_types)
         )
-        minimum = max(0.001, minimum_ms / 1000.0)
+        if evidence_types:
+            for kind in sorted(evidence_types):
+                self._record_evidence_locked(kind, now, wall)
+            self._candidate_last_mono = now
+            self._candidate_last_wall = wall
+            self._last_full_evidence_mono = now
+            self._last_full_evidence_wall = wall
+        for kind in list(self._evidence):
+            if kind not in evidence_types:
+                if now - self._evidence[kind].last_mono > 0.0:
+                    del self._evidence[kind]
+        if is_new_span:
+            self._candidate_person_count = 0
+            self._candidate_confidence = 0.0
+            self._candidate_peak_jpeg = None
+            self._candidate_peak_score = -1.0
+        if self._active_event is None:
+            if (
+                now >= self._cooldown_until
+                and self._evidence
+                and self._evidence_reached_threshold_locked(now)
+            ):
+                # Capture the promotion frame's peak and counts before
+                # promotion; once formal, later frames only extend.
+                if cand_peak > self._candidate_peak_score and cand_types:
+                    encoded = _encode_peak_jpeg(
+                        frame, int(self.settings.events.max_thumbnail_bytes)
+                    )
+                    if encoded is not None:
+                        self._candidate_peak_jpeg = encoded
+                        self._candidate_peak_score = float(cand_peak)
+                self._candidate_person_count = max(
+                    self._candidate_person_count, int(person_count)
+                )
+                self._candidate_confidence = max(
+                    self._candidate_confidence, float(max_confidence)
+                )
+                self._promote_candidate_locked(now)
+        event = self._active_event
+        if event is not None:
+            boundary_reached = now - event.start_mono >= max_duration or event.last_active_mono - event.start_mono >= max_duration
+            if boundary_reached:
+                self._finalize_strict_locked(
+                    emissions,
+                    end_mono=min(event.last_active_mono, event.start_mono + max_duration),
+                    end_wall=self._boundary_wall_locked(event),
+                )
+                return
+            self._refresh_formal_types_locked(event, now)
+            extend_types = {
+                kind
+                for kind in event.types & evidence_types
+                if self._evidence.get(kind) is not None
+            }
+            # A type whose real evidence span has already reached the threshold
+            # (even when it only now reached it inside this formal event, i.e.
+            # staggered types) keeps the formal episode alive for as long as
+            # the type's own evidence continues.  Its own evidence span is the
+            # continuity proof; the gap since the event's previous last-active
+            # evidence (possibly another type's) must not end it.
+            reached_types = {
+                kind
+                for kind in evidence_types
+                if self._evidence_span_locked(kind, now) >= threshold
+            }
+            extends_event = bool(extend_types or reached_types)
+            within_gap = now - event.last_active_mono <= max_gap
+            if extends_event and (reached_types or (was_continuing and within_gap)):
+                event.last_active_mono = now
+                event.last_active_wall = wall
+                event.last_activity_wall = wall
+                event.person_count = max(event.person_count, int(person_count))
+                event.confidence = max(event.confidence, float(max_confidence))
+                event.last_strong_wall = wall
+            elif weak_extension:
+
+                event.last_active_mono = now
+                event.last_active_wall = wall
+                event.last_activity_wall = wall
+                event.person_count = max(event.person_count, int(person_count))
+                event.confidence = max(event.confidence, float(max_confidence))
+                event.last_weak_wall = wall
+            if cand_peak > event.peak_score and cand_types and (
+                any_trigger or weak_extension
+            ):
+                encoded = _encode_peak_jpeg(
+                    frame, int(self.settings.events.max_thumbnail_bytes)
+                )
+                if encoded is not None:
+                    event.peak_jpeg = encoded
+                    event.peak_score = float(cand_peak)
+            last = event.last_active_mono
+            if now - event.start_mono >= max_duration or last - event.start_mono >= max_duration:
+                # Hard boundary: never let a sample after max count; settle at
+                # the last real evidence strictly before the boundary.  If the
+                # evidence that crossed the boundary is the sample at ``now``,
+                # the event still ends at the last evidence inside the window.
+                self._finalize_strict_locked(
+                    emissions,
+                    end_mono=min(last, event.start_mono + max_duration),
+                    end_wall=self._boundary_wall_locked(event),
+                )
+                return
+            if not any_trigger and not weak_extension and now - event.last_active_mono >= grace:
+                self._finalize_strict_locked(
+                    emissions,
+                    end_mono=event.last_active_mono,
+                    end_wall=event.last_active_wall,
+                )
+                return
+        self._housekeep_short_locked(now, wall)
+        self._candidate_person_count = max(
+            self._candidate_person_count,
+            0 if not any_trigger else int(person_count),
+        )
+        self._candidate_confidence = max(
+            self._candidate_confidence, 0.0 if not any_trigger else float(max_confidence)
+        )
+        if cand_types and (any_trigger or weak_extension):
+            if cand_peak > self._candidate_peak_score:
+                encoded = _encode_peak_jpeg(
+                    frame, int(self.settings.events.max_thumbnail_bytes)
+                )
+                if encoded is not None:
+                    self._candidate_peak_jpeg = encoded
+                    self._candidate_peak_score = float(cand_peak)
+        self._previous_trigger_frame = bool(evidence_types)
+    def _housekeep_short_locked(self, now: float, wall: datetime) -> None:
+        if self._active_event is not None:
+            return
+        if self._evidence:
+            # Evidence still exists (below threshold) only if it is fresh;
+            # stale evidence is already removed/handled above.
+            return
+        if self._candidate_last_mono is None:
+            return
+        window = self.settings.events.activity_window
+        if now - self._candidate_last_mono >= float(window.end_grace_seconds):
+            # Sub-threshold alert is recorded only (short_alerts), never posted.
+            self._bump("short_alerts")
+            self._candidate_last_mono = None
+            self._candidate_last_wall = None
+            self._candidate_person_count = 0
+            self._candidate_confidence = 0.0
+            self._candidate_peak_jpeg = None
+            self._candidate_peak_score = -1.0
+
+    def _promote_candidate_locked(self, now: float) -> None:
+        threshold = self._evidence_threshold_seconds()
+        first = min(self._evidence.values(), key=lambda item: item.start_mono)
+        spans = {k: self._evidence_span_locked(k, now) for k in self._evidence}
+        best = max(spans.values())
+        last = max((item.last_mono for item in self._evidence.values()), default=now)
+        wall = self._candidate_last_wall
+        event = _ActiveEvent(
+            external_id=f"yolo-{self.settings.stream_id}-{uuid.uuid4().hex}",
+            start_mono=first.start_mono,
+            start_wall=self._start_wall_for_locked(first.start_mono, wall or self._wall_time(), now),
+            last_active_mono=last,
+            last_active_wall=wall,
+            last_activity_wall=wall,
+            types={kind for kind in self._evidence if self._evidence_span_locked(kind, now) >= threshold},
+            peak_score=self._candidate_peak_score,
+            peak_jpeg=self._candidate_peak_jpeg,
+            person_count=self._candidate_person_count,
+            confidence=self._candidate_confidence,
+            last_strong_wall=wall,
+            formal=True,
+            evidence_seconds=best,
+            threshold_seconds=threshold,
+        )
+        self._active_event = event
+        # Preserve independent per-type evidence spans after promotion so
+        # staggered types can reach their own threshold and be added later.
+
+    @staticmethod
+    def _start_wall_for_locked(start_mono: float, wall: datetime, now: float) -> datetime:
+        return wall - timedelta(seconds=max(0.0, now - start_mono))
+
+    def _refresh_formal_types_locked(self, event: _ActiveEvent, now: float) -> None:
+        threshold = self._evidence_threshold_seconds()
+        for kind in list(self._evidence):
+            if self._evidence_span_locked(kind, now) >= threshold:
+                event.types.add(kind)
+
+    def _finalize_strict_locked(
+        self, emissions: list[_EventEmission], *, end_mono: float, end_wall: datetime | None
+    ) -> None:
+        event = self._active_event
+        if event is not None:
+            emissions.append(self._finalize(event, end_mono, end_wall or event.last_active_wall))
+            self._active_event = None
+            self._cooldown_until = end_mono + float(
+                self.settings.events.activity_window.cooldown_seconds
+            )
+        else:
+            if self._evidence or self._candidate_last_mono is not None:
+                self._bump("short_alerts")
+        self._drop_all_evidence_locked()
+
+    def _settle_strict_episode_locked(
+        self,
+        emissions: list[_EventEmission],
+        *,
+        end_mono: float,
+    ) -> None:
+        event = self._active_event
+        if event is not None:
+            emissions.append(self._finalize(event, end_mono, event.last_active_wall))
+            self._active_event = None
+            self._cooldown_until = end_mono + float(
+                self.settings.events.activity_window.cooldown_seconds
+            )
+        else:
+            if self._evidence or self._candidate_last_mono is not None:
+                self._bump("short_alerts")
+    def _finalize(self, event: _ActiveEvent, end_mono: float, end_wall: datetime) -> _EventEmission:
+        formal = bool(event.formal)
+        duration = max(0.0, float(end_mono) - float(event.start_mono))
+        if formal:
+            # A formal strict-mode event is only emitted after its real,
+            # metered evidence span reached the threshold.  The configured
+            # minimum is that threshold (never a way to pad a short event),
+            # and ``end`` is the last real evidence, never a later no-evidence
+            # frame.  The minimum can never push the event past the strict
+            # ``max_duration_seconds`` hard boundary.
+            max_duration = float(
+                self.settings.events.activity_window.max_duration_seconds
+            )
+            minimum = max(
+                0.001,
+                min(
+                    max_duration,
+                    max(float(event.threshold_seconds), float(event.evidence_seconds)),
+                ),
+            )
+        else:
+            minimum_ms = (
+                int(self.settings.events.activity_window.min_event_duration_ms)
+                if self.settings.events.activity_window.enabled
+                else int(self.settings.events.min_event_duration_ms)
+            )
+            minimum = max(0.001, minimum_ms / 1000.0)
         minimum_end = event.start_wall + timedelta(seconds=minimum)
         monotonic_end = event.start_wall + timedelta(seconds=max(duration, minimum))
         # Preserve the actual last-frame wall time in the normal case.  A wall
         # clock rollback cannot produce an inverted interval: fall back to the
-        # monotonic duration anchored at start.  Single-frame/same-second
+        # monotonic duration anchored at start.  Legacy single-frame/same-second
         # events get the configured minimum positive duration.
         if end_wall is None or end_wall < event.start_wall:
             finish = monotonic_end
@@ -1512,6 +2025,12 @@ class MonitorService:
             finish = minimum_end
         else:
             finish = end_wall
+        if formal:
+            hard_end = event.start_wall + timedelta(
+                seconds=float(self.settings.events.activity_window.max_duration_seconds)
+            )
+            if finish > hard_end:
+                finish = hard_end
         ordered = [
             item
             for item in ("bed_motion", "other_person", "main_person_leave_area")
@@ -1535,7 +2054,9 @@ class MonitorService:
             last_weak_wall=event.last_weak_wall,
             frames=1,
             timezone="Asia/Shanghai",
-
+            formal=formal,
+            evidence_seconds=round(float(max(0.0, event.evidence_seconds)), 3),
+            threshold_seconds=round(float(max(0.0, event.threshold_seconds)), 3),
         )
 
     # ------------------------------------------------------------- event queue

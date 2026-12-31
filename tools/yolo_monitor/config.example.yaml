@@ -53,16 +53,18 @@ events:
   frame_diff_threshold: 0.04            # 无姿态时的帧差兜底阈值（0..1）
   end_grace_seconds: 2.0                # 无活动后多久结束事件
   cooldown_seconds: 30.0                # 事件冷却/自动重标触发冷却
-  max_duration_seconds: 120.0           # 单个事件最大时长
-  min_event_duration_ms: 1                # 单帧/同秒事件的最小正时长（毫秒）
-  activity_window:                       # enabled=true 时按 episode 聚合；false 回退旧行为
+  max_duration_seconds: 120.0           # 单个事件最大时长（仅 activity_window.enabled=false 时使用）
+  min_event_duration_ms: 1              # 单帧/同秒事件的最小正时长（仅 legacy 模式；严格模式不可用来伪造 30 秒）
+  activity_window:                      # enabled=true：严格证据跨度模式（默认）；false：旧行为
     enabled: true
     weak_motion_threshold: 0.35          # 弱动作阈值；只延长已有 episode，不单独开事件
     weak_confirm_frames: 2               # 弱动作连续确认帧数
-    end_grace_seconds: 5.0               # 弱动作消失后等待多久结束 episode
-    cooldown_seconds: 5.0                # episode 结束后再次开始的冷却
-    max_duration_seconds: 300.0          # episode 硬上限
-    min_event_duration_ms: 1000          # episode 最小正时长（毫秒）
+    end_grace_seconds: 5.0               # 无新证据后等待多久结算 episode
+    cooldown_seconds: 5.0                # episode 结算后再次开始的冷却
+    max_duration_seconds: 300.0          # episode 硬上限；max 到达时以最后有效证据结束
+    min_event_duration_ms: 1000          # 仅 legacy 模式的最小正时长；严格模式不用于凑时长
+    min_observed_seconds: 30.0           # 严格模式：同一类型的真实有效证据跨度必须 >= 30 秒才转正式事件
+    max_evidence_gap_seconds: 5.0        # 严格模式：超过该帧间隔视为新的证据跨度（不得大于 min_observed/end_grace）
   main_tracking:                       # 主人物跨 ROI 的短时身份保持；false 回退旧行为
     enabled: false
     match_iou: 0.25                    # 当前 bbox 与上一主人物 bbox 的最小 IoU
