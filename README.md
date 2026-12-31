@@ -367,6 +367,7 @@ G.711 A-law/μ-law 在 `auto` 下会被转成 AAC，不再出现“不断失败�
 - 每个 concat 清单中的录像文件都带真实 `duration`，HLS、导出和事件切片使用同一套带 duration 的清单，修复原码流回放起点偏移；
 - 原码流（copy）HLS 从请求起点之前最近的关键帧开始生成，会话返回 `start_position_ms`（相对预卷起点的偏移），播放器据此跳过预卷、从接近请求 A 点的位置开始播放；转码 HLS 与精确导出按请求时间切边。精确切片/事件片段要求源区间无缺口覆盖；快速导出返回实际关键帧起点（`actual_start_ms`）；
 - 录像时间轴与文件连续播放时间轴严格区分：两段录像之间缺口超过 `RANGE_GAP_TOLERANCE_MS`（默认 500 ms）时**不会继续拼接**，播放/导出返回可解释错误并给出缺失区间；事件切片保持等待/重试，不生成错误片段；
+- 回放可选择显式开启“允许跳过缺口播放（仅本次回放）”：`POST /api/play` 的 `allow_gaps: true` 会跳过超过容忍值的缺口，只要请求区间仍有可用录像覆盖；仍有覆盖范围才会成功，完全没有覆盖时依旧返回 409。该选项默认 `false`，不影响事件片段或导出；`exact=True` 仍拒绝任何缺口。会话信息中的 `allow_gaps`、`has_gaps`、`missing_intervals` 用于前端展示被跳过的真实时间区间；
 - 相邻分片的毫秒级边界抖动（默认 |下一段.start − 上一段.end| ≤ `SEGMENT_BOUNDARY_SNAP_MS`=100 ms）由索引器吸附为连续：下一段起点对齐上一段终点、时长保持不变，避免把编码时间基的几毫秒抖动误判成真实缺口；超过阈值的缺口/重叠保持真实，仍按缺口/重叠规则处理。该吸附只改变数据库索引时间轴，不修改媒体文件；设为 0 可关闭；
 - 大于容忍值的重叠会被裁剪/去重；很小的边界重叠可容忍，并由测试覆盖；
 - `run_clip()` 在生成前确认源区间完整覆盖，生成后用 FFprobe 校验输出时长/终点；输出不足时抛出可识别的“源不完整/生成失败”，不会把请求的结束时间冒充实际结束时间；
@@ -387,7 +388,7 @@ DELETE /api/live      # 停止实时预览
 GET  /live/{session_id}/{filename}  # 实时 HLS 播放列表/分片
 GET  /api/segments    ?limit=12&offset=0  # 分片列表（items/limit/offset/total）
 GET  /api/segments/{id}/thumbnail   # 分片缩略图（按需生成并缓存）
-POST /api/play        { "start": "...", "end": "...", "transcode": false }
+POST /api/play        { "start": "...", "end": "...", "transcode": false, "allow_gaps": false }
 GET  /api/play/{id}
 DELETE /api/play/{id}
 GET  /hls/{session_id}/{filename}
@@ -403,7 +404,7 @@ POST /api/rescan      # 唤醒索引器并强制一次全量扫描
 
 常见错误语义：
 
-- 请求区间超出录像覆盖或存在超过 `RANGE_GAP_TOLERANCE_MS` 的缺口：`POST /api/play` 与 `POST /api/exports` 返回 **409**，`detail` 包含缺失/不可用区间信息；不会生成错误内容；
+- 请求区间超出录像覆盖或存在超过 `RANGE_GAP_TOLERANCE_MS` 的缺口：`POST /api/play` 与 `POST /api/exports` 返回 **409**，`detail` 包含缺失/不可用区间信息；不会生成错误内容。仅 `POST /api/play` 可用显式 `allow_gaps: true` 跳过缺口，且请求区间必须仍有录像覆盖；`exact=True`、事件片段和导出仍拒绝缺口；
 - HLS 会话数达到 `MAX_HLS_SESSIONS`：`POST /api/play` 返回 **429**；
 - 媒体处理/生成失败：`POST /api/play` 返回 **500**；`POST /api/exports` 在入队前的范围/媒体校验失败返回 **400**（入队后的失败体现在导出任务的 `status=failed` 与 `error`）；
 - 导出任务列表/详情中的 `actual_start_ms`、`actual_end_ms` 是实际输出起止时间；快速导出因关键帧对齐可能与请求时间略有差异，精确导出校验输出覆盖请求区间，覆盖不足时任务失败而不是返回虚假的结束时间；
