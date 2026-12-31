@@ -110,11 +110,16 @@ class Camera:
         )
 
     @contextmanager
-    def hls(self, start, end, transcode=False):
+    def hls(self, start, end, transcode=False, allow_gaps=False):
         manager = media.HlsManager(self.settings, self.db)
         try:
-            session = manager.create_session(camera_id='cam', start_ms=start, end_ms=end,
-                                             transcode=transcode)
+            session = manager.create_session(
+                camera_id='cam',
+                start_ms=start,
+                end_ms=end,
+                transcode=transcode,
+                allow_gaps=allow_gaps,
+            )
             assert session.process.wait(timeout=20) == 0, session.log_path.read_bytes()
             yield session
         finally:

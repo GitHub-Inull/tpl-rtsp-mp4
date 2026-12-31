@@ -86,6 +86,58 @@ def test_small_overlap_bounded_and_start_inside_uses_later_file(camera):
     assert_window(camera.output, 4100, 6000)
 
 
+def test_allow_gaps_skips_large_gap_and_reports_missing(camera):
+    camera.add(0, 4)
+    camera.add(6, 4)
+    plan = media.build_plan(camera.db, 'cam', 1000, 9000, allow_gaps=True)
+    assert plan.missing == [(4000, 6000)]
+    assert [(piece.seg_start_ms, piece.seg_end_ms) for piece in plan.pieces] == [
+        (0, 4000),
+        (6000, 10000),
+    ]
+
+    # The explicit opt-in applies to the playback plan, while exact validation
+    # and the default behavior continue to reject the same gap.
+    with pytest.raises(media.RangeUnavailableError):
+        media.build_plan(camera.db, 'cam', 1000, 9000)
+    with pytest.raises(media.RangeUnavailableError):
+        media.build_plan(camera.db, 'cam', 1000, 9000, allow_gaps=True, exact=True)
+    with pytest.raises(media.RangeUnavailableError):
+        camera.clip(1000, 9000, exact=True)
+
+    with camera.hls(1000, 9000, allow_gaps=True) as session:
+        assert session.allow_gaps is True
+        assert session.has_gaps is True
+        assert session.missing_intervals == [(4000, 6000)]
+        # The concat timeline skips the missing wall-clock interval.
+        assert session.media_start_ms == 1000
+        assert session.media_end_ms == 9000
+        assert (session.start_position_ms, session.end_position_ms) == (0, 6000)
+        # The output is the compressed play timeline: segment A (1-4s), then
+        # segment B (6-9s) directly after it, with the gap skipped.
+        frames = decode(session.playlist_path)
+        # HLS may include up to its post-roll tail; the middle must jump from
+        # segment A directly to segment B without a wall-clock 6s wait.
+        assert len(frames) >= 110
+        assert 1 in frames[:60] and 6 in frames[40:100]
+        assert 6 not in frames[:30]
+
+
+def test_allow_gaps_still_requires_some_coverage(camera, manifests):
+    camera.add(0, 4)
+    with pytest.raises(media.RangeUnavailableError) as error:
+        media.build_plan(camera.db, 'cam', 5000, 8000, allow_gaps=True)
+    assert error.value.reason == 'no_recordings'
+    assert error.value.missing == [(5000, 8000)]
+    # The first piece of a partially covered request is still available to
+    # play, with both the head and tail gaps reported.
+    plan = media.build_plan(camera.db, 'cam', 1000, 6000, allow_gaps=True)
+    assert plan.missing == [(4000, 6000)]
+    with camera.hls(1000, 6000, allow_gaps=True) as session:
+        assert session.missing_intervals == [(4000, 6000)]
+        assert session.end_position_ms == 3000
+
+
 def test_deleted_source_is_not_coverage(camera):
     camera.add(0).unlink()
     with pytest.raises(media.RangeUnavailableError) as error:

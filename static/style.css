@@ -198,6 +198,16 @@ input::placeholder, textarea::placeholder { color: #66788b; }
   line-height: 1.6;
   font-variant-numeric: tabular-nums;
 }
+.allow-gaps-notice {
+  margin: -6px 0 14px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 193, 7, 0.35);
+  border-radius: 8px;
+  background: rgba(255, 193, 7, 0.08);
+  color: #ffd27a;
+  font-size: 12px;
+  line-height: 1.6;
+}
 
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
 button {

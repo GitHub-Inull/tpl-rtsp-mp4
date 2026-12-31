@@ -409,6 +409,7 @@ def build_plan(
     tolerance_ms: int | None = None,
     *,
     exact: bool = False,
+    allow_gaps: bool = False,
     settings: Settings | None = None,
 ) -> TimelinePlan:
     """Plan how recordings cover ``[start_ms, end_ms]``.
@@ -424,9 +425,14 @@ def build_plan(
       concat timeline compresses them; actual times are mapped back);
     * gaps larger than ``tolerance_ms`` raise :class:`RangeUnavailableError`
       with explicit ``missing`` intervals;
+    * ``allow_gaps=True`` is an explicit playback-only opt-in: gaps beyond the
+      tolerance are allowed as long as at least some recording content covers
+      the requested range (the concat timeline skips the missing spans and
+      returns the missing intervals to the caller);
     * ``exact=True`` additionally requires gap-free coverage: any positive
       missing interval raises, so an exact clip can never contain content
-      outside the requested real-time window.
+      outside the requested real-time window.  Exact always wins over
+      ``allow_gaps``.
     """
     start_ms = int(start_ms)
     end_ms = int(end_ms)
@@ -478,7 +484,7 @@ def build_plan(
         )
 
     too_large = [(a, b) for a, b in missing if (b - a) > tolerance]
-    if too_large:
+    if too_large and not allow_gaps:
         raise _range_error(
             f"recording does not cover the requested range continuously "
             f"(gap tolerance {tolerance} ms)",
@@ -553,6 +559,12 @@ def select_window(
     last piece is the *first* piece covering the requested end.  That bounds
     all emitted content to the requested real-time window even when small
     overlaps are tolerated (duplicated content is inside the window).
+
+    With ``plan.missing`` allowed by :func:`build_plan` (``allow_gaps=True``),
+    the selected pieces are still concatenated in real-time order.  Requested
+    gaps (including head/tail gaps) are skipped by the concat timeline; the
+    generated media is shorter than the requested wall-clock span and clients
+    can identify the omitted real-time intervals from ``plan.missing``.
     """
     start_ms = plan.requested_start_ms
     end_ms = plan.requested_end_ms
@@ -644,6 +656,7 @@ def resolve_range(
     tolerance_ms: int | None = None,
     *,
     exact: bool = False,
+    allow_gaps: bool = False,
     settings: Settings | None = None,
 ) -> list[dict]:
     """Return the indexed segments that cover the requested range.
@@ -656,7 +669,8 @@ def resolve_range(
 
     Raises :class:`RangeUnavailableError` (with ``.reason`` and ``.missing``)
     when the range is not covered beyond the tolerance, or when ``exact`` is
-    true and there is any gap at all.
+    true and there is any gap at all.  ``allow_gaps`` is forwarded to
+    :func:`build_plan` for playback callers that explicitly opt in.
     """
     plan = build_plan(
         db,
@@ -665,6 +679,7 @@ def resolve_range(
         end_ms,
         tolerance_ms,
         exact=exact,
+        allow_gaps=allow_gaps,
         settings=settings,
     )
     return [piece.segment for piece in plan.pieces]
@@ -1390,7 +1405,12 @@ class HlsSession:
     created_at: float
     last_access: float
     missing_intervals: list[tuple[int, int]] = field(default_factory=list)
+    allow_gaps: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def has_gaps(self) -> bool:
+        return bool(self.missing_intervals)
 
     def touch(self) -> None:
         with self._lock:
@@ -1439,16 +1459,21 @@ class HlsManager:
         start_ms: int,
         end_ms: int,
         transcode: bool | None = None,
+        allow_gaps: bool = False,
     ) -> HlsSession:
         """Start an HLS playback session.
 
         ``transcode=None`` uses the ``PLAYBACK_TRANSCODE`` default; ``True`` /
         ``False`` are explicit overrides, so a request can really disable
         transcoding when the environment default is on (audit P2).
+        ``allow_gaps=True`` is an explicit per-request opt-in for HLS playback:
+        large gaps are skipped and returned in ``missing_intervals``; requests
+        that have no useful coverage at all are still rejected.
         """
         if end_ms <= start_ms:
             raise MediaError("end must be after start")
         use_transcode = bool(self.settings.playback_transcode) if transcode is None else bool(transcode)
+        use_allow_gaps = bool(allow_gaps)
 
         with self._lock:
             self._cleanup_locked()
@@ -1471,6 +1496,7 @@ class HlsManager:
                 int(end_ms),
                 tolerance,
                 exact=False,
+                allow_gaps=use_allow_gaps,
                 settings=self.settings,
             )
             if any(piece.wants_trim for piece in plan.pieces):
@@ -1635,6 +1661,7 @@ class HlsManager:
                 media_start_ms=selection.effective_start_ms,
                 media_end_ms=selection.expected_end_ms,
                 transcode=use_transcode,
+                allow_gaps=use_allow_gaps,
                 log_path=log_path,
                 created_at=now,
                 last_access=now,
@@ -1709,6 +1736,8 @@ class HlsManager:
             "media_start_ms": session.media_start_ms,
             "media_end_ms": session.media_end_ms,
             "transcode": session.transcode,
+            "allow_gaps": session.allow_gaps,
+            "has_gaps": session.has_gaps,
             "missing_intervals": [[int(a), int(b)] for a, b in session.missing_intervals],
         }
 

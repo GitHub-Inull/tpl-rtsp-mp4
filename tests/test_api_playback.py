@@ -17,6 +17,7 @@ def recording(web, tmp_path):
     web.db.upsert_segment(dict(camera_id='camera1', path=str(path), start_ms=START,
                                end_ms=START + 5000, duration_ms=5000, size_bytes=0,
                                mtime_ns=path.stat().st_mtime_ns, keyframes_ms='[0]'))
+    return path
 
 
 @pytest.mark.parametrize('options,expected', [({}, True), ({'transcode': False}, False)])
@@ -40,6 +41,9 @@ def test_play_event_window(client, web, recording, monkeypatch, options, expecte
     assert session['requested_end_ms'] == event['clip_end_ms'] == START + 700
     assert session['end_position_ms'] - session['start_position_ms'] == 700
     assert session['transcode'] is expected
+    assert session['allow_gaps'] is False
+    assert session['has_gaps'] is False
+    assert session['missing_intervals'] == []
     cmd, = commands
     if expected:
         assert 'libx264' in cmd and 'scale=-2:540' in cmd
@@ -94,6 +98,98 @@ def test_missing_media_and_empty_window(client, endpoint):
     url = '/api/' + endpoint
     assert client.post(url, json=ISO).status_code == 409
     assert client.post(url, json={'start': START, 'end': START}).status_code == 422
+    # Playback has an explicit allow_gaps opt-in, but it never turns a range
+    # without any recording into a successful session.
+    if endpoint == 'play':
+        assert client.post(url, json=ISO | {'allow_gaps': True}).status_code == 409
+    else:
+        # Exports do not accept or honor the playback-only option and remain strict.
+        response = client.post(url, json=ISO | {'allow_gaps': True})
+        assert response.status_code in (409, 422)
+
+
+def test_play_allow_gaps_skips_and_reports_missing(client, web, tmp_path, monkeypatch):
+    # Create two separate source files with a large gap between them.  The
+    # shared ``recording`` fixture above intentionally stays unchanged.
+    first = tmp_path / 'source-a.mp4'
+    first.touch()
+    second = tmp_path / 'source-b.mp4'
+    second.touch()
+    web.db.upsert_segment(dict(camera_id='camera1', path=str(first),
+                               start_ms=START, end_ms=START + 3000,
+                               duration_ms=3000, size_bytes=0,
+                               mtime_ns=first.stat().st_mtime_ns,
+                               keyframes_ms='[0]'))
+    web.db.upsert_segment(dict(camera_id='camera1', path=str(second),
+                               start_ms=START + 5000, end_ms=START + 8000,
+                               duration_ms=3000, size_bytes=0,
+                               mtime_ns=second.stat().st_mtime_ns,
+                               keyframes_ms='[0]'))
+    commands = []
+
+    def launch(cmd, **kwargs):
+        commands.append(cmd)
+        Path(cmd[-1]).write_text('#EXTM3U\n#EXTINF:1.000,\nseg-000000.m4s\n', encoding='ascii')
+        return SimpleNamespace(poll=lambda: 0, returncode=0)
+
+    monkeypatch.setattr(media.subprocess, 'Popen', launch)
+    payload = {'start': START, 'end': START + 6000}
+    strict = client.post('/api/play', json=payload)
+    assert strict.status_code == 409, strict.text
+    assert 'missing' in strict.json()['detail']
+
+    response = client.post('/api/play', json=payload | {'allow_gaps': True})
+    assert response.status_code == 200, response.text
+    session = response.json()
+    assert session['allow_gaps'] is True
+    assert session['has_gaps'] is True
+    assert session['missing_intervals'] == [[START + 3000, START + 5000]]
+    assert session['transcode'] is True
+    assert session['end_position_ms'] - session['start_position_ms'] == 4000
+    info = client.get('/api/play/' + session['session_id'])
+    assert info.status_code == 200
+    assert info.json()['allow_gaps'] is True
+    assert info.json()['has_gaps'] is True
+    assert info.json()['missing_intervals'] == session['missing_intervals']
+    assert client.delete('/api/play/' + session['session_id']).status_code == 200
+
+    # Fast/copy playback must also honor the opt-in while preserve the A/B
+    # bounds and concat ordering.
+    copy_response = client.post('/api/play', json={
+        'start': START,
+        'end': START + 6000,
+        'transcode': False,
+        'allow_gaps': True,
+    })
+    assert copy_response.status_code == 200, copy_response.text
+    assert copy_response.json()['transcode'] is False
+    assert len(commands) == 2
+
+
+def test_post_play_passes_allow_gaps_to_session(client, web, monkeypatch):
+    captured = {}
+
+    def create_session(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(session_id='play-session-gaps')
+
+    monkeypatch.setattr(web.hls_manager, 'create_session', create_session)
+    monkeypatch.setattr(
+        web.hls_manager,
+        'info',
+        lambda session_id: {
+            'session_id': session_id,
+            'transcode': False,
+            'allow_gaps': True,
+            'has_gaps': False,
+            'missing_intervals': [],
+        },
+    )
+    payload = {'start': START, 'end': START + 700, 'allow_gaps': True}
+    response = client.post('/api/play', json=payload)
+    assert response.status_code == 200
+    assert captured['allow_gaps'] is True
+    assert response.json()['allow_gaps'] is True
 
 
 @pytest.mark.parametrize('web,configured', [({'API_TOKEN': ''}, False),

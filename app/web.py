@@ -199,6 +199,10 @@ class PlayRequest(BaseModel):
     # None => use PLAYBACK_TRANSCODE; explicit False disables transcode even
     # when the environment default is enabled.
     transcode: bool | None = None
+    # Explicit playback-only opt-in: skip gaps beyond RANGE_GAP_TOLERANCE_MS
+    # when some recordings still cover the request.  Default false preserves
+    # the original strict behavior; exports/event clips do not accept this flag.
+    allow_gaps: bool = False
 
 
 class ExportRequest(BaseModel):
@@ -2266,6 +2270,7 @@ def play(body: PlayRequest, request: Request, user: dict[str, Any] = Depends(req
             start_ms=start_ms,
             end_ms=end_ms,
             transcode=body.transcode,
+            allow_gaps=body.allow_gaps,
         )
     except RangeUnavailableError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2294,6 +2299,7 @@ def play(body: PlayRequest, request: Request, user: dict[str, Any] = Depends(req
             "start_ms": start_ms,
             "end_ms": end_ms,
             "transcode": bool(result.get("transcode")),
+            "allow_gaps": bool(result.get("allow_gaps")),
             "session_id": session.session_id,
         },
     )

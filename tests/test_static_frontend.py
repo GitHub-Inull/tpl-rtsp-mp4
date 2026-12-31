@@ -71,7 +71,29 @@ def test_explicit_unchecked_transcode(page):
     assert "$('transcode').checked=info.playback_transcode_default" in function('applyTranscodeInfo')
     play = function('playRange')
     assert "transcode=$('transcode').checked===true;" in play
-    assert re.search(r'JSON\.stringify\(\{[^}]*,transcode(?::transcode)?,?\}', play)
+    body = re.search(r'JSON\.stringify\(\{(.*?)\}', play).group(1)
+    assert re.search(r'(?:^|,)transcode(?::transcode)?(?:,|$)', body)
+
+
+def test_allow_gaps_is_opt_in_playback_only(page):
+    allow = page.elements['allow-gaps']
+    assert allow['type'] == 'checkbox'
+    assert 'checked' not in allow
+    assert '允许跳过缺口播放（仅本次回放）' in TEMPLATE_HTML
+    play = function('playRange')
+    assert "allowGaps=$('allow-gaps').checked===true;" in play
+    body = re.search(r'JSON\.stringify\(\{(.*?)\}', play).group(1)
+    assert re.search(r'(?:^|,)allow_gaps:allowGaps(?:,|$)', body)
+    assert "setAllowGapsState(true,response.missing_intervals)" in play
+    export_code = function('createExport')
+    assert 'allow_gaps' not in export_code
+    assert 'allow-gaps' not in export_code
+    stop = function('stopPlayback')
+    assert 'allowGapsState' in stop or 'allowGapsSessionId' in stop
+    cleanup = function('setAllowGapsState')
+    assert 'allow-gaps-notice' in cleanup
+    assert 'formatRangePrecise' in cleanup
+    assert 'state.allowGapsSessionId' in function('stopPlayback')
 
 
 @pytest.mark.parametrize('kind,loader', [('events', 'loadEvents'), ('exports', 'fetchExports'),

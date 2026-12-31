@@ -29,6 +29,7 @@ const state = {
   initialTabApplied: false,
   hls: null,
   sessionId: null,
+  allowGapsSessionId: null,
   bounds: null,
   playerMode: 'idle',
   playbackToken: 0,
@@ -180,6 +181,35 @@ function numberOrNull(value) {
 function boolOrNull(value) {
   if (value === true || value === false) return value;
   return null;
+}
+
+function setAllowGapsState(allowGaps, missingIntervals = []) {
+  const checkbox = $('allow-gaps');
+  if (checkbox) checkbox.checked = allowGaps === true;
+  const notice = $('allow-gaps-notice');
+  if (!notice) return;
+  if (allowGaps !== true) {
+    notice.hidden = true;
+    notice.textContent = '';
+    return;
+  }
+  const intervals = Array.isArray(missingIntervals)
+    ? missingIntervals.filter((item) => Array.isArray(item) && item.length >= 2)
+    : [];
+  if (intervals.length) {
+    const text = intervals
+      .map(([start, end]) => formatRangePrecise(start, end))
+      .join('；');
+    notice.textContent = `本次回放跳过缺失区间：${text}`;
+  } else {
+    notice.textContent = '本次回放已允许跳过缺口（未发现缺失区间）。';
+  }
+  notice.hidden = false;
+}
+
+function clearAllowGapsState() {
+  state.allowGapsSessionId = null;
+  setAllowGapsState(false);
 }
 
 function formatSafeRange(startMs, endMs) {
@@ -1149,6 +1179,7 @@ async function createExport(exact) {
     showToast(err.message, true);
     return;
   }
+  // allow_gaps is deliberately playback-only; exports keep strict gap rejection.
   const height = exact ? Number($('exact-height').value || 0) : 0;
   const button = $(exact ? 'export-exact' : 'export-fast');
   button.disabled = true;
@@ -1338,8 +1369,13 @@ function stopPlayback(showDefaultPlaceholder = true) {
   destroyHlsInstance();
   if (state.sessionId) {
     releasePlaybackSession(state.sessionId, true);
-    state.sessionId = null;
   }
+  if (state.allowGapsSessionId && state.allowGapsSessionId !== state.sessionId) {
+    releasePlaybackSession(state.allowGapsSessionId, true);
+  }
+  state.sessionId = null;
+  state.allowGapsSessionId = null;
+  setAllowGapsState(false);
   state.liveSessionId = null;
   state.playerMode = 'idle';
   state.bounds = null;
@@ -1535,6 +1571,7 @@ async function playRange() {
   }
 
   const transcode = $('transcode').checked === true;
+  const allowGaps = $('allow-gaps').checked === true;
   const button = $('play-btn');
   button.disabled = true;
   button.textContent = '准备播放…';
@@ -1543,7 +1580,15 @@ async function playRange() {
   const token = state.playbackToken;
   state.playerMode = 'archive';
   $('video').muted = false;
-  setPlaceholder('正在生成 HLS 播放会话…', transcode ? '兼容转码模式，J3455 上可能需要较久' : '流复制模式');
+  setAllowGapsState(false);
+  setPlaceholder(
+    '正在生成 HLS 播放会话…',
+    transcode
+      ? '兼容转码模式，J3455 上可能需要较久'
+      : allowGaps
+        ? '流复制模式（已允许跳过缺口）'
+        : '流复制模式'
+  );
   $('player-info').textContent = '';
 
   try {
@@ -1555,6 +1600,8 @@ async function playRange() {
         end: new Date(range.end).toISOString(),
         // Always explicit: false must be able to override PLAYBACK_TRANSCODE.
         transcode,
+        // This opt-in applies only to this archive playback request.
+        allow_gaps: allowGaps,
       }),
     });
 
@@ -1568,6 +1615,13 @@ async function playRange() {
     }
 
     state.sessionId = response.session_id;
+    if (response.allow_gaps === true) {
+      state.allowGapsSessionId = response.session_id;
+      setAllowGapsState(true, response.missing_intervals);
+    } else {
+      state.allowGapsSessionId = null;
+      setAllowGapsState(false);
+    }
     const bounds = {
       start: response.start_position_ms / 1000,
       end: response.end_position_ms / 1000,
@@ -1622,9 +1676,11 @@ async function playRange() {
 
     const mediaStart = numberOrNull(response.media_start_ms);
     $('player-info').textContent =
-      `请求 ${formatRangePrecise(range.start, range.end)} · 媒体起点 ${mediaStart !== null ? formatFullMs(mediaStart) : '未知'} · ${response.transcode ? 'H.264 转码' : '原码流复制'}`;
+      `请求 ${formatRangePrecise(range.start, range.end)} · 媒体起点 ${mediaStart !== null ? formatFullMs(mediaStart) : '未知'} · ${response.transcode ? 'H.264 转码' : '原码流复制'}` +
+      (response.allow_gaps === true ? ' · 已允许跳过缺口' : '');
   } catch (err) {
     if (token !== state.playbackToken || state.playerMode !== 'archive') return;
+    setAllowGapsState(false);
     setPlaceholder('无法播放该区间', err.message);
     showToast(`播放失败：${err.message}`, true);
   } finally {
@@ -4095,6 +4151,12 @@ function init() {
     if (state.sessionId) {
       releasePlaybackSession(state.sessionId, true);
     }
+    if (state.allowGapsSessionId && state.allowGapsSessionId !== state.sessionId) {
+      releasePlaybackSession(state.allowGapsSessionId, true);
+    }
+    state.sessionId = null;
+    state.allowGapsSessionId = null;
+    setAllowGapsState(false);
   });
   window.addEventListener('pageshow', (event) => {
     if (!event.persisted) return;

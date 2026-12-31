@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RTSP Archive</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261224c">
+  <link rel="stylesheet" href="/static/style.css?v=20261229a">
   <script src="/static/hls.min.js"></script>
 </head>
 <body>
@@ -125,6 +125,11 @@
           <span id="transcode-label">兼容转码播放（H.264，NAS CPU 压力较大）</span>
         </label>
         <p id="transcode-state" class="transcode-state"></p>
+        <label class="check">
+          <input id="allow-gaps" type="checkbox">
+          <span>允许跳过缺口播放（仅本次回放）</span>
+        </label>
+        <p id="allow-gaps-notice" class="allow-gaps-notice" role="status" hidden></p>
         <div class="actions">
           <button id="live-btn" class="primary" type="button">实时播放</button>
           <button id="play-btn" class="primary">播放区间</button>
@@ -137,6 +142,7 @@
           快速模式使用原码流复制，起点会落在关键帧；精确模式会重新编码，按所选时间切边。
           精确模式默认原始分辨率；3.5 GB 内存上 4K 重编码可能因内存不足被系统终止，请改用 720p/1080p 或快速导出。
           浏览器无法直接解码 4K HEVC 时，可勾选兼容转码播放，但 J3455 上速度较慢。
+          勾选“允许跳过缺口播放（仅本次回放）”后，回放会跳过录像缺失区间并提示缺失时间；导出仍保持严格缺口校验。
         </p>
       </div>
 
@@ -574,6 +580,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status"></div>
-  <script src="/static/app.js?v=20261224c"></script>
+  <script src="/static/app.js?v=20261229a"></script>
 </body>
 </html>
